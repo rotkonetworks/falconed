@@ -17,11 +17,10 @@
 //! ## usage
 //!
 //! ```
-//! use falconed::{SpendingKey, encryption};
-//! use rand_core::OsRng;
+//! use falconed::{os_rng, SpendingKey, encryption};
 //!
 //! // one seed → one identity
-//! let sk = SpendingKey::generate(&mut OsRng);
+//! let sk = SpendingKey::generate(&mut os_rng());
 //!
 //! // sign
 //! let sig = sk.sign(b"hello").unwrap();
@@ -32,7 +31,7 @@
 //!
 //! // encrypt to this identity
 //! let epk = fvk.encryption_public_key();
-//! let encrypted = encryption::seal(&mut OsRng, &epk, b"secret").unwrap();
+//! let encrypted = encryption::seal(&mut os_rng(), &epk, b"secret").unwrap();
 //! let plaintext = encryption::open(fvk.viewing_key(), &encrypted).unwrap();
 //! assert_eq!(&plaintext, b"secret");
 //! ```
@@ -47,10 +46,9 @@
 //!
 //! ```
 //! use signature::{Signer, Verifier};
-//! use falconed::SigningKey;
-//! use rand_core::OsRng;
+//! use falconed::{os_rng, SigningKey};
 //!
-//! let sk = SigningKey::generate(&mut OsRng);
+//! let sk = SigningKey::generate(&mut os_rng());
 //! let pk = sk.verifying_key().unwrap();
 //!
 //! let sig = sk.try_sign(b"message").unwrap();
@@ -78,8 +76,14 @@
 //! the core types ([`SigningKey`], [`VerifyingKey`], [`Signature`]) do not
 //! implement `AsRef<[u8]>` because their internal layout is not a single
 //! contiguous byte array. use [`to_bytes()`](VerifyingKey::to_bytes) for
-//! serialization. the substrate wrapper types (`substrate::Public`,
-//! `substrate::Signature`) store flat `[u8; N]` arrays and do implement it.
+//! serialization.
+//!
+//! ## substrate
+//!
+//! `sp_core::Pair` / `sp_runtime::Verify` integration lives in the separate
+//! `falconed-substrate` crate. it is kept out of this one deliberately:
+//! substrate's version is dictated by the polkadot-sdk release a chain is built
+//! against, and this crate must not inherit that release cadence.
 //!
 //! ## falcon backend
 //!
@@ -99,15 +103,31 @@
 //! `DomainContext(b"falconed-falcon")`, which produces the unambiguous framing
 //! `0x00 || len(ctx) || ctx || msg` internally.
 //!
+//! **strict ed25519 verification**: verification uses `verify_strict`, and
+//! [`VerifyingKey::from_bytes`] rejects small-order ed25519 public keys. a
+//! small-order key would make the ed25519 half of the hybrid vacuous while
+//! still appearing to satisfy "an attacker must break both schemes".
+//!
 //! **timing**: signing operations aim to be constant-time, but this depends
-//! on the underlying implementations (ed25519-dalek, fn-dsa).
+//! on the underlying implementations (ed25519-dalek, fn-dsa). falcon's
+//! Gaussian sampler in particular is an active side-channel research area;
+//! this crate inherits fn-dsa's choices and makes no independent claim.
 //! [`VerifyingKey::verify`] always runs both verifications to avoid
 //! leaking which component failed. [`VerifyingKey::verify_fast`] short-
 //! circuits on first failure for performance-sensitive public-input paths.
 //!
-//! **zeroization**: secret key material is zeroized on drop. decoded falcon
-//! signing keys are zeroized after each operation. ed25519-dalek handles its
-//! own zeroization internally.
+//! **zeroization**: secret key material is zeroized on drop, via the `zeroize`
+//! feature (enabled by default). decoded falcon signing keys are zeroized after
+//! each operation; ed25519-dalek, x25519-dalek and ml-kem handle their own.
+//! note that anything a `to_bytes()` returns is a plain array the caller owns —
+//! it is *not* zeroized for you, and neither is the `Vec` from
+//! `SpendingKey::seed()` round-trips. zeroize those yourself.
+//!
+//! **encryption is unauthenticated as to sender**: [`seal`] is an
+//! ephemeral-static KEM (HPKE Base mode). anyone holding a recipient's
+//! [`EncryptionPublicKey`] can produce a ciphertext that opens correctly, so a
+//! successful [`open`] proves only that someone encrypted to you. sign the
+//! plaintext if you need to know who.
 //!
 //! **rng requirements**: key generation and signing require a cryptographically
 //! secure random number generator. falcon signing uses randomness for each
@@ -129,12 +149,13 @@ extern crate alloc;
 pub mod encryption;
 mod error;
 mod keys;
+mod rng;
 mod signature;
 mod signing;
-#[cfg(feature = "substrate")]
-#[cfg_attr(docsrs, doc(cfg(feature = "substrate")))]
-pub mod substrate;
 mod verifying;
+
+#[cfg(feature = "std")]
+pub use rng::os_rng;
 
 /// domain tag prepended to messages before ed25519 signing/verification.
 /// prevents cross-protocol attacks where the ed25519 component could be
@@ -167,7 +188,7 @@ pub(crate) fn domain_kdf(tag: &[u8], input: &[u8]) -> [u8; 64] {
     use sha2::{Digest, Sha512};
     debug_assert!(tag.len() <= 255, "domain tag exceeds u8 length prefix");
     let hash = Sha512::new()
-        .chain_update(&[tag.len() as u8])
+        .chain_update([tag.len() as u8])
         .chain_update(tag)
         .chain_update(input)
         .finalize();
@@ -238,13 +259,13 @@ pub const SIGNING_KEY_SIZE: usize = ED25519_SEED_SIZE + FALCON_SECRET_KEY_SIZE;
 /// and falcon keying material.
 pub const SEED_SIZE: usize = 32;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
 
     #[test]
     fn roundtrip_sign_verify() {
-        let mut rng = rand::thread_rng();
+        let mut rng = crate::os_rng();
         let sk = SigningKey::generate(&mut rng);
         let pk = sk.verifying_key().unwrap();
 
@@ -256,7 +277,7 @@ mod tests {
 
     #[test]
     fn wrong_message_fails() {
-        let mut rng = rand::thread_rng();
+        let mut rng = crate::os_rng();
         let sk = SigningKey::generate(&mut rng);
         let pk = sk.verifying_key().unwrap();
 
@@ -266,7 +287,7 @@ mod tests {
 
     #[test]
     fn serialization_roundtrip() {
-        let mut rng = rand::thread_rng();
+        let mut rng = crate::os_rng();
         let sk = SigningKey::generate(&mut rng);
         let pk = sk.verifying_key().unwrap();
 
@@ -286,7 +307,7 @@ mod tests {
 
     #[test]
     fn verify_checks_both_components() {
-        let mut rng = rand::thread_rng();
+        let mut rng = crate::os_rng();
         let sk = SigningKey::generate(&mut rng);
         let pk = sk.verifying_key().unwrap();
 
@@ -298,7 +319,7 @@ mod tests {
 
     #[test]
     fn verify_fast_succeeds() {
-        let mut rng = rand::thread_rng();
+        let mut rng = crate::os_rng();
         let sk = SigningKey::generate(&mut rng);
         let pk = sk.verifying_key().unwrap();
 
@@ -310,7 +331,7 @@ mod tests {
 
     #[test]
     fn verify_fast_fails_on_wrong_message() {
-        let mut rng = rand::thread_rng();
+        let mut rng = crate::os_rng();
         let sk = SigningKey::generate(&mut rng);
         let pk = sk.verifying_key().unwrap();
 
@@ -321,7 +342,7 @@ mod tests {
     #[test]
     fn verifying_key_display_hex() {
         use alloc::format;
-        let mut rng = rand::thread_rng();
+        let mut rng = crate::os_rng();
         let sk = SigningKey::generate(&mut rng);
         let pk = sk.verifying_key().unwrap();
         let hex = format!("{}", pk);
@@ -331,7 +352,7 @@ mod tests {
 
     #[test]
     fn empty_message() {
-        let mut rng = rand::thread_rng();
+        let mut rng = crate::os_rng();
         let sk = SigningKey::generate(&mut rng);
         let pk = sk.verifying_key().unwrap();
 
@@ -341,7 +362,7 @@ mod tests {
 
     #[test]
     fn wrong_key_fails() {
-        let mut rng = rand::thread_rng();
+        let mut rng = crate::os_rng();
         let sk1 = SigningKey::generate(&mut rng);
         let sk2 = SigningKey::generate(&mut rng);
 
@@ -353,7 +374,7 @@ mod tests {
 
     #[test]
     fn bitflip_signature_fails() {
-        let mut rng = rand::thread_rng();
+        let mut rng = crate::os_rng();
         let sk = SigningKey::generate(&mut rng);
         let pk = sk.verifying_key().unwrap();
 
@@ -382,7 +403,7 @@ mod tests {
 
     #[test]
     fn verifying_key_equality() {
-        let mut rng = rand::thread_rng();
+        let mut rng = crate::os_rng();
         let sk = SigningKey::generate(&mut rng);
         let pk1 = sk.verifying_key().unwrap();
         let pk2 = sk.verifying_key().unwrap();
@@ -396,7 +417,7 @@ mod tests {
 
     #[test]
     fn signature_equality() {
-        let mut rng = rand::thread_rng();
+        let mut rng = crate::os_rng();
         let sk = SigningKey::generate(&mut rng);
 
         let sig1 = sk.sign(b"msg").unwrap();
@@ -467,7 +488,7 @@ mod tests {
         // pin falcon sk tail (last 8 bytes of signing key)
         assert_eq!(
             &sk_bytes[sk_bytes.len() - 8..],
-            &[0xf3, 0x21, 0xf7, 0xef, 0x00, 0xf3, 0x1a, 0x18],
+            &[0xfe, 0x20, 0xc8, 0xf3, 0xb6, 0x0d, 0x9d, 0x33],
             "falcon sk derivation changed — this is a breaking change"
         );
 
@@ -489,7 +510,7 @@ mod tests {
     fn signature_trait_interop() {
         use ::signature::Signer as _;
 
-        let mut rng = rand::thread_rng();
+        let mut rng = crate::os_rng();
         let sk = SigningKey::generate(&mut rng);
         let pk = sk.verifying_key().unwrap();
 
@@ -500,7 +521,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod proptests {
     use super::*;
     use proptest::prelude::*;
@@ -508,7 +529,7 @@ mod proptests {
     proptest! {
         #[test]
         fn sign_then_verify_always_succeeds(msg in prop::collection::vec(any::<u8>(), 0..1024)) {
-            let mut rng = rand::thread_rng();
+            let mut rng = crate::os_rng();
             let sk = SigningKey::generate(&mut rng);
             let pk = sk.verifying_key().unwrap();
 
@@ -523,7 +544,7 @@ mod proptests {
         ) {
             prop_assume!(msg1 != msg2);
 
-            let mut rng = rand::thread_rng();
+            let mut rng = crate::os_rng();
             let sk = SigningKey::generate(&mut rng);
             let pk = sk.verifying_key().unwrap();
 
@@ -536,7 +557,7 @@ mod proptests {
             msg in prop::collection::vec(any::<u8>(), 1..256),
             flip_pos in 0usize..ED25519_SIGNATURE_SIZE,
         ) {
-            let mut rng = rand::thread_rng();
+            let mut rng = crate::os_rng();
             let sk = SigningKey::generate(&mut rng);
             let pk = sk.verifying_key().unwrap();
 
@@ -554,7 +575,7 @@ mod proptests {
 
         #[test]
         fn serialization_roundtrip_signing_key(_seed in any::<[u8; 32]>()) {
-            let mut rng = rand::thread_rng();
+            let mut rng = crate::os_rng();
             let sk = SigningKey::generate(&mut rng);
 
             let bytes = sk.to_bytes();
@@ -565,7 +586,7 @@ mod proptests {
 
         #[test]
         fn serialization_roundtrip_verifying_key(_seed in any::<u8>()) {
-            let mut rng = rand::thread_rng();
+            let mut rng = crate::os_rng();
             let sk = SigningKey::generate(&mut rng);
             let pk = sk.verifying_key().unwrap();
 

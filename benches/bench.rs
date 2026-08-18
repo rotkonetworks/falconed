@@ -1,20 +1,21 @@
 //! benchmarks for falconed.
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
+use std::hint::black_box;
 use falconed::SigningKey;
-use rand::rngs::OsRng;
+use falconed::os_rng;
 
 fn bench_keygen(c: &mut Criterion) {
     c.bench_function("SigningKey::generate", |b| {
         b.iter(|| {
-            let sk = SigningKey::generate(&mut OsRng);
+            let sk = SigningKey::generate(&mut os_rng());
             black_box(sk)
         })
     });
 }
 
 fn bench_sign(c: &mut Criterion) {
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = SigningKey::generate(&mut os_rng());
     let msg = b"the quick brown fox jumps over the lazy dog";
 
     c.bench_function("SigningKey::sign", |b| {
@@ -26,7 +27,7 @@ fn bench_sign(c: &mut Criterion) {
 }
 
 fn bench_verify(c: &mut Criterion) {
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = SigningKey::generate(&mut os_rng());
     let pk = sk.verifying_key().unwrap();
     let msg = b"the quick brown fox jumps over the lazy dog";
     let sig = sk.sign(msg).unwrap();
@@ -40,7 +41,7 @@ fn bench_verify(c: &mut Criterion) {
 }
 
 fn bench_verify_fast(c: &mut Criterion) {
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = SigningKey::generate(&mut os_rng());
     let pk = sk.verifying_key().unwrap();
     let msg = b"the quick brown fox jumps over the lazy dog";
     let sig = sk.sign(msg).unwrap();
@@ -54,7 +55,7 @@ fn bench_verify_fast(c: &mut Criterion) {
 }
 
 fn bench_verifying_key_derivation(c: &mut Criterion) {
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = SigningKey::generate(&mut os_rng());
 
     c.bench_function("SigningKey::verifying_key", |b| {
         b.iter(|| {

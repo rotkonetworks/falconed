@@ -37,10 +37,9 @@ pub const FULL_VIEWING_KEY_SIZE: usize =
 /// store it securely — compromise of the spending key compromises everything.
 ///
 /// ```
-/// use falconed::SpendingKey;
-/// use rand_core::OsRng;
+/// use falconed::{os_rng, SpendingKey};
 ///
-/// let sk = SpendingKey::generate(&mut OsRng);
+/// let sk = SpendingKey::generate(&mut os_rng());
 ///
 /// // sign
 /// let sig = sk.sign(b"hello").unwrap();
@@ -59,7 +58,7 @@ impl SpendingKey {
     /// generate a new spending key from a csprng.
     pub fn generate<R>(csprng: &mut R) -> Self
     where
-        R: rand_core::CryptoRng + rand_core::RngCore,
+        R: rand_core::CryptoRng + ?Sized,
     {
         let mut seed = [0u8; SEED_SIZE];
         csprng.fill_bytes(&mut seed);
@@ -101,10 +100,9 @@ impl SpendingKey {
     /// seed is zeroized before this method returns.
     ///
     /// ```
-    /// use falconed::SpendingKey;
-    /// use rand_core::OsRng;
-    ///
-    /// let sk = SpendingKey::generate(&mut OsRng);
+    /// use falconed::{os_rng, SpendingKey};
+        ///
+    /// let sk = SpendingKey::generate(&mut os_rng());
     /// let (signing, viewing) = sk.into_keys();
     /// // seed is gone — only signing + viewing keys remain
     /// ```
@@ -163,6 +161,10 @@ impl SpendingKey {
     }
 
     /// sign a message. delegates to the inner [`SigningKey`].
+    ///
+    /// requires the `std` feature; see [`SigningKey::sign`].
+    #[cfg(feature = "std")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
     pub fn sign(&self, msg: &[u8]) -> Result<Signature, Error> {
         self.signing_key.sign(msg)
     }
@@ -170,7 +172,7 @@ impl SpendingKey {
     /// sign a message with explicit rng. delegates to the inner [`SigningKey`].
     pub fn sign_with_rng<R>(&self, rng: &mut R, msg: &[u8]) -> Result<Signature, Error>
     where
-        R: rand_core::CryptoRng + rand_core::RngCore,
+        R: rand_core::CryptoRng + ?Sized,
     {
         self.signing_key.sign_with_rng(rng, msg)
     }
@@ -193,6 +195,7 @@ impl Drop for SpendingKey {
 #[cfg(feature = "zeroize")]
 impl zeroize::ZeroizeOnDrop for SpendingKey {}
 
+#[cfg(feature = "std")]
 impl signature::Signer<Signature> for SpendingKey {
     fn try_sign(&self, msg: &[u8]) -> Result<Signature, signature::Error> {
         self.sign(msg).map_err(|_| signature::Error::new())
@@ -208,10 +211,9 @@ impl signature::Signer<Signature> for SpendingKey {
 /// spending authority.
 ///
 /// ```
-/// use falconed::{SpendingKey, encryption};
-/// use rand_core::OsRng;
+/// use falconed::{os_rng, SpendingKey, encryption};
 ///
-/// let sk = SpendingKey::generate(&mut OsRng);
+/// let sk = SpendingKey::generate(&mut os_rng());
 /// let fvk = sk.full_viewing_key().unwrap();
 ///
 /// // verify
@@ -220,7 +222,7 @@ impl signature::Signer<Signature> for SpendingKey {
 ///
 /// // encrypt + decrypt
 /// let epk = fvk.encryption_public_key();
-/// let encrypted = encryption::seal(&mut OsRng, &epk, b"secret").unwrap();
+/// let encrypted = encryption::seal(&mut os_rng(), &epk, b"secret").unwrap();
 /// let plaintext = encryption::open(fvk.viewing_key(), &encrypted).unwrap();
 /// assert_eq!(&plaintext, b"secret");
 /// ```
@@ -308,7 +310,7 @@ impl FullViewingKey {
 #[cfg(feature = "zeroize")]
 impl zeroize::ZeroizeOnDrop for FullViewingKey {}
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::encryption;
@@ -331,7 +333,7 @@ mod tests {
 
     #[test]
     fn sign_with_spending_key_verify_with_fvk() {
-        let sk = SpendingKey::generate(&mut rand_core::OsRng);
+        let sk = SpendingKey::generate(&mut crate::os_rng());
         let fvk = sk.full_viewing_key().unwrap();
 
         let sig = sk.sign(b"test message").unwrap();
@@ -341,7 +343,7 @@ mod tests {
 
     #[test]
     fn encrypt_to_fvk_decrypt_with_fvk() {
-        let mut rng = rand_core::OsRng;
+        let mut rng = crate::os_rng();
         let sk = SpendingKey::generate(&mut rng);
         let fvk = sk.full_viewing_key().unwrap();
 
@@ -404,7 +406,7 @@ mod tests {
 
     #[test]
     fn full_viewing_key_serialization_roundtrip() {
-        let sk = SpendingKey::generate(&mut rand_core::OsRng);
+        let sk = SpendingKey::generate(&mut crate::os_rng());
         let fvk = sk.full_viewing_key().unwrap();
 
         let bytes = fvk.to_bytes();
@@ -424,7 +426,7 @@ mod tests {
     fn signer_trait_on_spending_key() {
         use ::signature::Signer as _;
 
-        let sk = SpendingKey::generate(&mut rand_core::OsRng);
+        let sk = SpendingKey::generate(&mut crate::os_rng());
         let sig = sk.try_sign(b"trait test").unwrap();
         let fvk = sk.full_viewing_key().unwrap();
         assert!(fvk.verify(b"trait test", &sig).is_ok());
@@ -443,7 +445,7 @@ mod tests {
 
     #[test]
     fn cross_identity_decrypt_fails() {
-        let mut rng = rand_core::OsRng;
+        let mut rng = crate::os_rng();
         let sk1 = SpendingKey::from_seed(&[1u8; SEED_SIZE]);
         let sk2 = SpendingKey::from_seed(&[2u8; SEED_SIZE]);
 

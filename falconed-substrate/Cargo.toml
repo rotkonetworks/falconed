@@ -1,0 +1,41 @@
+[package]
+name = "falconed-substrate"
+version = "0.1.0"
+edition = "2021"
+# higher than falconed's own 1.85: the polkadot-sdk dependency graph pulls in
+# crates requiring 1.89. another reason this glue is not in the core crate.
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+description = "substrate sp_core::Pair integration for falconed hybrid post-quantum keys"
+repository = "https://github.com/rotkonetworks/falconed"
+keywords = ["cryptography", "substrate", "post-quantum", "polkadot"]
+categories = ["cryptography"]
+
+# NOTE: sp-* versions are dictated by the polkadot-sdk release your target
+# runtime is built against, NOT by crates.io latest. pin these to match your
+# chain. this is precisely why the glue lives in its own crate: the core
+# `falconed` crate must not inherit substrate's release cadence.
+
+[features]
+default = ["std"]
+std = [
+    "falconed/std",
+    "codec/std",
+    "scale-info/std",
+    "sp-core/std",
+    "sp-runtime/std",
+    "sp-crypto-hashing/std",
+]
+
+[dependencies]
+falconed = { path = "..", version = "0.1.0", default-features = false }
+
+codec = { package = "parity-scale-codec", version = "3.6", default-features = false, features = ["derive"] }
+scale-info = { version = "2", default-features = false, features = ["derive"] }
+sp-core = { version = "43", default-features = false, features = ["full_crypto"] }
+sp-runtime = { version = "48", default-features = false }
+sp-crypto-hashing = { version = "0.1", default-features = false }
+zeroize = { version = "1.8", default-features = false }
+
+[dev-dependencies]
+rand_core = { version = "0.9", features = ["os_rng"] }

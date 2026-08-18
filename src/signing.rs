@@ -34,7 +34,7 @@ impl SigningKey {
     /// independent ed25519 and falcon keys via [`from_seed`](Self::from_seed).
     pub fn generate<R>(csprng: &mut R) -> Self
     where
-        R: rand_core::CryptoRng + rand_core::RngCore,
+        R: rand_core::CryptoRng + ?Sized,
     {
         let mut seed = [0u8; SEED_SIZE];
         csprng.fill_bytes(&mut seed);
@@ -52,8 +52,8 @@ impl SigningKey {
     /// derive a signing key deterministically from a 32-byte master seed.
     ///
     /// the seed is expanded via SHA-512 into independent keying material:
-    /// - ed25519 seed = `SHA-512("falconed-ed25519" || master)[0..32]`
-    /// - falcon rng seed = `SHA-512("falconed-falcon" || master)[0..32]`
+    /// - ed25519 seed = `SHA-512(len || "falconed-ed25519" || master)[0..32]`
+    /// - falcon rng seed = `SHA-512(len || "falconed-falcon" || master)[0..32]`
     ///
     /// the master seed is not stored — [`to_bytes`](Self::to_bytes) returns
     /// the expanded `ed25519_seed || falcon_sk`. callers who need the seed
@@ -102,11 +102,16 @@ impl SigningKey {
     /// produces a hybrid signature containing both ed25519 and falcon
     /// signatures over the same message.
     ///
+    /// requires the `std` feature, which supplies the OS entropy source. on
+    /// bare metal use [`sign_with_rng`](Self::sign_with_rng) instead.
+    ///
     /// # errors
     ///
     /// returns an error if the internal key state is corrupted.
+    #[cfg(feature = "std")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
     pub fn sign(&self, msg: &[u8]) -> Result<Signature, Error> {
-        self.sign_with_rng(&mut rand_core::OsRng, msg)
+        self.sign_with_rng(&mut crate::os_rng(), msg)
     }
 
     /// sign a message with explicit rng for the falcon component.
@@ -122,7 +127,7 @@ impl SigningKey {
     /// returns an error if the internal key state is corrupted.
     pub fn sign_with_rng<R>(&self, rng: &mut R, msg: &[u8]) -> Result<Signature, Error>
     where
-        R: rand_core::CryptoRng + rand_core::RngCore,
+        R: rand_core::CryptoRng + ?Sized,
     {
         use ed25519_dalek::Signer;
 
@@ -133,8 +138,16 @@ impl SigningKey {
         let mut falcon_signer: SigningKey512 = FnDsaSigningKey::decode(&self.falcon_sk)
             .ok_or(Error::InvalidFalconKey)?;
 
+        // fn-dsa speaks rand_core 0.6; bridge without altering the byte stream.
+        let mut falcon_rng = crate::rng::FnDsaRng(rng);
         let mut falcon_sig = [0u8; FALCON_SIGNATURE_SIZE];
-        falcon_signer.sign(rng, &crate::FALCON_DOMAIN_CTX, &HASH_ID_RAW, msg, &mut falcon_sig);
+        falcon_signer.sign(
+            &mut falcon_rng,
+            &crate::FALCON_DOMAIN_CTX,
+            &HASH_ID_RAW,
+            msg,
+            &mut falcon_sig,
+        );
         // falcon_signer is ZeroizeOnDrop, automatically zeroized here
 
         Ok(Signature::from_parts(ed_sig, falcon_sig))
@@ -250,6 +263,7 @@ impl zeroize::Zeroize for SigningKey {
 #[cfg(feature = "zeroize")]
 impl zeroize::ZeroizeOnDrop for SigningKey {}
 
+#[cfg(feature = "std")]
 impl signature::Signer<Signature> for SigningKey {
     fn try_sign(&self, msg: &[u8]) -> Result<Signature, signature::Error> {
         self.sign(msg).map_err(|_| signature::Error::new())
@@ -257,11 +271,21 @@ impl signature::Signer<Signature> for SigningKey {
 }
 
 impl signature::RandomizedSigner<Signature> for SigningKey {
-    fn try_sign_with_rng(
+    /// # panics
+    ///
+    /// the `signature` crate's trait admits a fallible rng, while falcon
+    /// signing needs an infallible byte source. an rng error therefore panics
+    /// rather than producing a signature from degraded randomness. pass an
+    /// infallible rng (`Error = Infallible`) and this cannot trigger; use
+    /// [`SigningKey::sign_with_rng`] directly if you want to handle rng
+    /// failure yourself.
+    fn try_sign_with_rng<R: rand_core::TryCryptoRng + ?Sized>(
         &self,
-        rng: &mut impl rand_core::CryptoRngCore,
+        rng: &mut R,
         msg: &[u8],
     ) -> Result<Signature, signature::Error> {
-        self.sign_with_rng(rng, msg).map_err(|_| signature::Error::new())
+        let mut rng = rand_core::UnwrapErr(rng);
+        self.sign_with_rng(&mut rng, msg)
+            .map_err(|_| signature::Error::new())
     }
 }

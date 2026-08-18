@@ -13,6 +13,8 @@ pub enum Error {
     InvalidEd25519Key,
     /// invalid falcon key bytes.
     InvalidFalconKey,
+    /// invalid ml-kem key bytes (non-canonical encoding).
+    InvalidMlKemKey,
     /// invalid signature bytes.
     InvalidSignature,
     /// invalid key length.
@@ -29,6 +31,7 @@ impl fmt::Display for Error {
             Error::VerificationFailed => write!(f, "signature verification failed"),
             Error::InvalidEd25519Key => write!(f, "invalid ed25519 key"),
             Error::InvalidFalconKey => write!(f, "invalid falcon key"),
+            Error::InvalidMlKemKey => write!(f, "invalid ml-kem key"),
             Error::InvalidSignature => write!(f, "invalid signature"),
             Error::InvalidLength => write!(f, "invalid length"),
             Error::EncryptionFailed => write!(f, "encryption failed"),

@@ -1,8 +1,12 @@
-//! substrate integration.
+//! substrate integration for [`falconed`] hybrid post-quantum keys.
 //!
 //! provides wrapper types implementing [`sp_core::crypto::Pair`] and
 //! [`sp_runtime::traits::Verify`] for use in substrate runtimes.
-//! enable with `features = ["substrate"]`.
+//!
+//! this lives in its own crate rather than behind a feature on `falconed`
+//! because the correct `sp-*` version is the one your target runtime's
+//! polkadot-sdk release uses, not whatever is newest on crates.io. pinning it
+//! here keeps that cadence out of the core crypto crate.
 //!
 //! ## account model
 //!
@@ -13,6 +17,12 @@
 //! and ecosystem compatibility. the full `Public` is stored once at
 //! account creation and looked up when cryptographic operations are needed.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+#![deny(missing_docs)]
+#![warn(clippy::all)]
+
+extern crate alloc;
+
 use alloc::vec::Vec;
 use codec::{Decode, Encode, Input, MaxEncodedLen, Output};
 use sp_core::crypto::{
@@ -21,7 +31,7 @@ use sp_core::crypto::{
     Signature as TraitSignature,
 };
 
-use crate::{
+use falconed::{
     ENCRYPTION_PUBLIC_KEY_SIZE, SEED_SIZE, SIGNATURE_SIZE, SIGNING_KEY_SIZE, VERIFYING_KEY_SIZE,
 };
 
@@ -60,13 +70,13 @@ impl Public {
     }
 
     /// parse the verifying key from this identity.
-    pub fn verifying_key(&self) -> Result<crate::VerifyingKey, crate::Error> {
-        crate::VerifyingKey::from_bytes(self.verifying_key_bytes())
+    pub fn verifying_key(&self) -> Result<falconed::VerifyingKey, falconed::Error> {
+        falconed::VerifyingKey::from_bytes(self.verifying_key_bytes())
     }
 
     /// parse the encryption public key from this identity.
-    pub fn encryption_public_key(&self) -> Result<crate::EncryptionPublicKey, crate::Error> {
-        crate::EncryptionPublicKey::from_bytes(self.encryption_public_key_bytes())
+    pub fn encryption_public_key(&self) -> Result<falconed::EncryptionPublicKey, falconed::Error> {
+        falconed::EncryptionPublicKey::from_bytes(self.encryption_public_key_bytes())
     }
 }
 
@@ -289,9 +299,9 @@ impl sp_runtime::traits::Verify for Signature {
         _signer: &sp_core::crypto::AccountId32,
     ) -> bool {
         panic!(
-            "falconed::substrate::Signature::verify() cannot verify from AccountId32. \
+            "falconed_substrate::Signature::verify() cannot verify from AccountId32. \
              Use Pair::verify_with_public() with the full Public key instead. \
-             See the substrate module docs for the correct verification path."
+             See the crate docs for the correct verification path."
         );
     }
 }
@@ -328,21 +338,12 @@ impl Clone for Pair {
 
 impl Drop for Pair {
     fn drop(&mut self) {
-        #[cfg(feature = "zeroize")]
-        {
-            zeroize::Zeroize::zeroize(&mut self.seed);
-            zeroize::Zeroize::zeroize(&mut self.signing_key_bytes);
-        }
-        #[cfg(not(feature = "zeroize"))]
-        {
-            crate::zeroize_bytes(&mut self.seed);
-            crate::zeroize_bytes(&mut self.signing_key_bytes);
-        }
+        zeroize::Zeroize::zeroize(&mut self.seed);
+        zeroize::Zeroize::zeroize(&mut self.signing_key_bytes);
         // public_bytes is public material, no need to zeroize
     }
 }
 
-#[cfg(feature = "zeroize")]
 impl zeroize::ZeroizeOnDrop for Pair {}
 
 impl CryptoType for Pair {
@@ -365,10 +366,10 @@ impl Pair {
         message: M,
         pubkey: &Public,
     ) -> bool {
-        let Ok(vk) = crate::VerifyingKey::from_bytes(pubkey.verifying_key_bytes()) else {
+        let Ok(vk) = falconed::VerifyingKey::from_bytes(pubkey.verifying_key_bytes()) else {
             return false;
         };
-        let Ok(s) = crate::Signature::from_bytes(&sig.0) else {
+        let Ok(s) = falconed::Signature::from_bytes(&sig.0) else {
             return false;
         };
         vk.verify(message.as_ref(), &s).is_ok()
@@ -379,6 +380,10 @@ impl TraitPair for Pair {
     type Public = Public;
     type Seed = [u8; SEED_SIZE];
     type Signature = Signature;
+    // a proof of possession is just a signature under this key; sp-core's
+    // default `generate_proof_of_possession` / `verify_proof_of_possession`
+    // build and check it over the standard PoP statement.
+    type ProofOfPossession = Signature;
 
     fn from_seed_slice(seed_slice: &[u8]) -> Result<Self, SecretStringError> {
         if seed_slice.len() != SEED_SIZE {
@@ -387,7 +392,7 @@ impl TraitPair for Pair {
         let mut seed = [0u8; SEED_SIZE];
         seed.copy_from_slice(seed_slice);
 
-        let spending_key = crate::SpendingKey::from_seed(&seed);
+        let spending_key = falconed::SpendingKey::from_seed(&seed);
         let verifying_key = spending_key
             .verifying_key()
             .map_err(|_| SecretStringError::InvalidSeed)?;
@@ -425,7 +430,7 @@ impl TraitPair for Pair {
     }
 
     fn sign(&self, message: &[u8]) -> Signature {
-        let sk = crate::SigningKey::from_bytes(&self.signing_key_bytes)
+        let sk = falconed::SigningKey::from_bytes(&self.signing_key_bytes)
             .expect("stored signing key bytes are valid");
         let sig = sk.sign(message).expect("signing with valid key succeeds");
         Signature(sig.to_bytes())
@@ -536,12 +541,12 @@ mod tests {
         let epk = public.encryption_public_key().unwrap();
 
         // derive viewing key from same seed to decrypt
-        let spending = crate::SpendingKey::from_seed_slice(pair.to_raw_vec().as_slice()).unwrap();
+        let spending = falconed::SpendingKey::from_seed_slice(pair.to_raw_vec().as_slice()).unwrap();
         let viewing = spending.viewing_key();
 
-        let mut rng = rand_core::OsRng;
-        let encrypted = crate::encryption::seal(&mut rng, &epk, b"hello chain").unwrap();
-        let decrypted = crate::encryption::open(viewing, &encrypted).unwrap();
+        let mut rng = falconed::os_rng();
+        let encrypted = falconed::encryption::seal(&mut rng, &epk, b"hello chain").unwrap();
+        let decrypted = falconed::encryption::open(viewing, &encrypted).unwrap();
         assert_eq!(&decrypted, b"hello chain");
     }
 }

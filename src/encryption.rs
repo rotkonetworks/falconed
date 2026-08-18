@@ -9,11 +9,16 @@
 //!
 //! ```text
 //! master_seed (32 bytes)
-//!   ├─ SHA-512("falconed-ed25519" || seed)  → ed25519 signing key
-//!   ├─ SHA-512("falconed-falcon"  || seed)  → falcon-512 signing key
-//!   ├─ SHA-512("falconed-x25519"  || seed)  → x25519 ECDH secret key
-//!   └─ SHA-512("falconed-mlkem"   || seed)  → ml-kem-768 decapsulation key
+//!   ├─ SHA-512(len || "falconed-ed25519" || seed)[..32] → ed25519 signing key
+//!   ├─ SHA-512(len || "falconed-falcon"  || seed)[..32] → falcon-512 signing key
+//!   ├─ SHA-512(len || "falconed-x25519"  || seed)[..32] → x25519 ECDH secret key
+//!   └─ SHA-512(len || "falconed-mlkem"   || seed)       → ml-kem-768 (d||z) seed
 //! ```
+//!
+//! the ml-kem branch consumes the full 64-byte SHA-512 output as the FIPS 203
+//! `(d || z)` seed pair. that mapping is defined by the standard, so the
+//! derived key depends only on the seed — not on how any dependency happens to
+//! consume an rng internally.
 //!
 //! ## viewing key
 //!
@@ -30,6 +35,14 @@
 //!
 //! ## security considerations
 //!
+//! **no sender authentication**: this is an ephemeral-static KEM, equivalent to
+//! HPKE's Base mode. the recipient learns nothing about who sent a message, and
+//! *anyone* holding the recipient's [`EncryptionPublicKey`] can produce a
+//! ciphertext that opens correctly. "this opened under my viewing key" means
+//! only that someone encrypted it to me — never that a particular party sent
+//! it. if you need to know the sender, sign the plaintext with a
+//! [`SigningKey`](crate::SigningKey) and encrypt the signed blob.
+//!
 //! **KEM combiner**: the hybrid KEM combiner hashes both shared secrets together
 //! with full transcript binding (all public keys and ciphertexts) to ensure both
 //! components contribute to the final shared secret. the ml-kem shared secret
@@ -43,10 +56,10 @@
 //! behaviour. small-order ephemeral keys that would zero out the x25519
 //! component are rejected.
 //!
-//! **deterministic derivation**: key derivation from seeds depends on the
-//! internal behaviour of the `ml-kem` and `rand_chacha` crates. upgrading
-//! these dependencies may change derived keys for the same seed. pin
-//! dependency versions and verify test vectors before upgrading.
+//! **deterministic derivation**: ml-kem key derivation is spec-defined and
+//! stable across dependency versions. the x25519 branch is a plain clamped
+//! scalar, likewise stable. verify the pinned test vectors before upgrading
+//! regardless.
 //!
 //! **viewing key isolation**: the x25519 static secret in a [`ViewingKey`]
 //! MUST NOT be reused in other protocols (Noise, WireGuard, etc.). the
@@ -57,11 +70,14 @@ use crate::error::Error;
 use crate::SEED_SIZE;
 
 use alloc::vec::Vec;
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit as AeadKeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-use ml_kem::kem::{Decapsulate, Encapsulate};
-use ml_kem::{Ciphertext, EncodedSizeUser, KemCore, MlKem768};
 use ml_kem::array::typenum::Unsigned;
+use ml_kem::kem::{
+    Ciphertext as KemCiphertext, Decapsulate, Encapsulate, FromSeed, Key, KeyExport, KeyInit,
+    KeySizeUser, Seed, TryKeyInit,
+};
+use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem768};
 use sha2::{Digest, Sha512};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey, StaticSecret};
@@ -75,19 +91,22 @@ pub const X25519_PUBLIC_KEY_SIZE: usize = 32;
 pub const X25519_SECRET_KEY_SIZE: usize = 32;
 
 /// ml-kem-768 ciphertext size in bytes.
-const MLKEM_CIPHERTEXT_SIZE: usize = <MlKem768 as KemCore>::CiphertextSize::USIZE;
+const MLKEM_CIPHERTEXT_SIZE: usize = <MlKem768 as ml_kem::kem::Kem>::CiphertextSize::USIZE;
 
 /// ml-kem-768 encapsulation key size.
-const MLKEM_EK_SIZE: usize = <MlKemEk as EncodedSizeUser>::EncodedSize::USIZE;
+const MLKEM_EK_SIZE: usize = <MlKemEk as KeySizeUser>::KeySize::USIZE;
 
-/// ml-kem-768 decapsulation key size.
-const MLKEM_DK_SIZE: usize = <MlKemDk as EncodedSizeUser>::EncodedSize::USIZE;
+/// ml-kem-768 decapsulation key seed size.
+///
+/// ml-kem decapsulation keys serialize as their 64-byte `(d || z)` seed, which
+/// is the format FIPS 203 prefers and the only one that round-trips exactly.
+const MLKEM_DK_SEED_SIZE: usize = <MlKemDk as KeySizeUser>::KeySize::USIZE;
 
 /// capsule size: x25519 ephemeral pk (32) + ml-kem ciphertext.
 pub const CAPSULE_SIZE: usize = X25519_PUBLIC_KEY_SIZE + MLKEM_CIPHERTEXT_SIZE;
 
-/// viewing key size: x25519 secret (32) + ml-kem decapsulation key.
-pub const VIEWING_KEY_SIZE: usize = X25519_SECRET_KEY_SIZE + MLKEM_DK_SIZE;
+/// viewing key size: x25519 secret (32) + ml-kem decapsulation seed (64).
+pub const VIEWING_KEY_SIZE: usize = X25519_SECRET_KEY_SIZE + MLKEM_DK_SEED_SIZE;
 
 /// encryption public key size: x25519 public key (32) + ml-kem encapsulation key.
 pub const ENCRYPTION_PUBLIC_KEY_SIZE: usize = X25519_PUBLIC_KEY_SIZE + MLKEM_EK_SIZE;
@@ -107,14 +126,16 @@ const KEY_COMMITMENT_SIZE: usize = 32;
 // --- compile-time consistency checks ---
 
 const _: () = assert!(CAPSULE_SIZE == X25519_PUBLIC_KEY_SIZE + MLKEM_CIPHERTEXT_SIZE);
-const _: () = assert!(VIEWING_KEY_SIZE == X25519_SECRET_KEY_SIZE + MLKEM_DK_SIZE);
+const _: () = assert!(VIEWING_KEY_SIZE == X25519_SECRET_KEY_SIZE + MLKEM_DK_SEED_SIZE);
 const _: () = assert!(ENCRYPTION_PUBLIC_KEY_SIZE == X25519_PUBLIC_KEY_SIZE + MLKEM_EK_SIZE);
+// the ml-kem seed is exactly one SHA-512 output, consumed whole.
+const _: () = assert!(MLKEM_DK_SEED_SIZE == 64);
 
 // --- type aliases ---
 
-type MlKemDk = <MlKem768 as KemCore>::DecapsulationKey;
-type MlKemEk = <MlKem768 as KemCore>::EncapsulationKey;
-type MlKemCt = Ciphertext<MlKem768>;
+type MlKemDk = DecapsulationKey<MlKem768>;
+type MlKemEk = EncapsulationKey<MlKem768>;
+type MlKemCt = KemCiphertext<MlKem768>;
 
 // --- shared secret newtype ---
 
@@ -158,7 +179,7 @@ fn key_commitment(
 ) -> [u8; KEY_COMMITMENT_SIZE] {
     let tag = b"falconed-key-commit";
     let hash = Sha512::new()
-        .chain_update(&[tag.len() as u8])
+        .chain_update([tag.len() as u8])
         .chain_update(tag)
         .chain_update(shared_secret)
         .chain_update(nonce)
@@ -189,6 +210,10 @@ pub struct EncryptionPublicKey {
 /// this type intentionally does not implement `Clone`, `Debug`, or
 /// `AsRef<[u8]>` — secret key material should not be trivially copyable
 /// or accidentally logged.
+///
+/// zeroization of both components is handled by the underlying crates
+/// (`x25519-dalek` and `ml-kem`), which is why this type has no `Drop` impl of
+/// its own; it requires the `zeroize` feature (enabled by default).
 pub struct ViewingKey {
     x25519: StaticSecret,
     mlkem_dk: MlKemDk,
@@ -232,19 +257,16 @@ impl ViewingKey {
         x_seed.copy_from_slice(&x_kdf[..32]);
         let x25519 = StaticSecret::from(x_seed);
         zeroize_bytes(&mut x_kdf);
-
-        // derive ml-kem-768 keypair from deterministically seeded rng
-        let mut mlkem_kdf = domain_kdf(b"falconed-mlkem", seed);
-        let mut mlkem_rng_seed = [0u8; 32];
-        mlkem_rng_seed.copy_from_slice(&mlkem_kdf[..32]);
-        zeroize_bytes(&mut mlkem_kdf);
-
-        use rand_chacha::rand_core::SeedableRng;
-        let mut mlkem_rng = rand_chacha::ChaCha20Rng::from_seed(mlkem_rng_seed);
-        let (mlkem_dk, _mlkem_ek) = MlKem768::generate(&mut mlkem_rng);
-
         zeroize_bytes(&mut x_seed);
-        zeroize_bytes(&mut mlkem_rng_seed);
+
+        // derive the ml-kem (d || z) seed pair directly: the full 64-byte
+        // SHA-512 output is exactly the seed FIPS 203 expects. no intermediate
+        // rng, so the mapping cannot drift with a dependency's internals.
+        let mut mlkem_seed = domain_kdf(b"falconed-mlkem", seed);
+        let seed_arr = Seed::<MlKem768>::try_from(&mlkem_seed[..])
+            .expect("SHA-512 output is exactly the ml-kem seed size");
+        let (mlkem_dk, _mlkem_ek) = MlKem768::from_seed(&seed_arr);
+        zeroize_bytes(&mut mlkem_seed);
 
         Self { x25519, mlkem_dk }
     }
@@ -269,19 +291,18 @@ impl ViewingKey {
     fn decapsulate(&self, capsule: &Capsule) -> Result<SharedSecret, Error> {
         // run both KEM components unconditionally to avoid timing leaks
         // that would distinguish "non-contributory x25519" from "bad ml-kem".
+        // ml-kem decapsulation is infallible by construction (implicit
+        // rejection), so only the x25519 contributory check can fail.
         let x_shared = self.x25519.diffie_hellman(&capsule.x25519_ephemeral);
         let x_ok = x_shared.was_contributory();
 
         let x_static_pk = X25519PublicKey::from(&self.x25519);
         let mlkem_ek = self.mlkem_dk.encapsulation_key();
+        let mlkem_shared = self.mlkem_dk.decapsulate(&capsule.mlkem_ciphertext);
 
-        let mlkem_result = self.mlkem_dk.decapsulate(&capsule.mlkem_ciphertext);
-
-        // check both after running both
         if !x_ok {
             return Err(Error::DecryptionFailed);
         }
-        let mlkem_shared = mlkem_result.map_err(|_| Error::DecryptionFailed)?;
 
         // ml-kem shared secret first (conservative ordering).
         // includes x25519 ciphertext + public key per X-Wing construction.
@@ -289,13 +310,13 @@ impl ViewingKey {
         // length-prefixed domain tag for consistency with crate-wide KDF design.
         let kem_tag = b"falconed-hybrid-kem";
         let combined = Sha512::new()
-            .chain_update(&[kem_tag.len() as u8])
+            .chain_update([kem_tag.len() as u8])
             .chain_update(kem_tag)
-            .chain_update(&mlkem_shared)
+            .chain_update(mlkem_shared)
             .chain_update(x_shared.as_bytes())
             .chain_update(capsule.x25519_ephemeral.as_bytes())
             .chain_update(x_static_pk.as_bytes())
-            .chain_update(mlkem_ek.as_bytes().as_slice())
+            .chain_update(mlkem_ek.to_bytes().as_slice())
             .chain_update(capsule.mlkem_ciphertext.as_slice())
             .finalize();
 
@@ -306,12 +327,14 @@ impl ViewingKey {
 
     /// serialize the viewing key to bytes.
     ///
-    /// format: `x25519_secret (32) || mlkem_dk`
+    /// format: `x25519_secret (32) || mlkem_seed (64)`
+    ///
+    /// the ml-kem component is its `(d || z)` seed, not an expanded key. the
+    /// returned array is secret material and is *not* zeroized for you.
     pub fn to_bytes(&self) -> [u8; VIEWING_KEY_SIZE] {
         let mut out = [0u8; VIEWING_KEY_SIZE];
         out[..X25519_SECRET_KEY_SIZE].copy_from_slice(&self.x25519.to_bytes());
-        let dk_bytes = self.mlkem_dk.as_bytes();
-        out[X25519_SECRET_KEY_SIZE..].copy_from_slice(dk_bytes.as_slice());
+        out[X25519_SECRET_KEY_SIZE..].copy_from_slice(self.mlkem_dk.to_bytes().as_slice());
         out
     }
 
@@ -326,45 +349,13 @@ impl ViewingKey {
         let x25519 = StaticSecret::from(x_bytes);
         zeroize_bytes(&mut x_bytes);
 
-        let dk_bytes = &bytes[X25519_SECRET_KEY_SIZE..];
-        let dk_encoded: &ml_kem::Encoded<MlKemDk> =
-            dk_bytes.try_into().map_err(|_| Error::InvalidLength)?;
-        let mlkem_dk = MlKemDk::from_bytes(dk_encoded);
-
-        // validate: re-encode and check round-trip consistency
-        if mlkem_dk.as_bytes() != *dk_encoded {
-            return Err(Error::InvalidLength);
-        }
+        // every 64-byte string is a valid (d || z) seed, so this cannot fail
+        // beyond the length check already performed above.
+        let seed = Key::<MlKemDk>::try_from(&bytes[X25519_SECRET_KEY_SIZE..])
+            .map_err(|_| Error::InvalidLength)?;
+        let mlkem_dk = <MlKemDk as KeyInit>::new(&seed);
 
         Ok(Self { x25519, mlkem_dk })
-    }
-}
-
-impl Drop for ViewingKey {
-    fn drop(&mut self) {
-        // StaticSecret handles its own zeroization via x25519-dalek.
-        // zeroize the ml-kem decapsulation key byte-by-byte through its
-        // encoded representation. this avoids struct-level write_volatile
-        // which may not cover padding or internal layout.
-        #[cfg(feature = "zeroize")]
-        {
-            // zeroize the encoded bytes directly
-            let dk_bytes = self.mlkem_dk.as_bytes();
-            let ptr = dk_bytes.as_ptr() as *mut u8;
-            let len = dk_bytes.len();
-            let slice = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
-            zeroize::Zeroize::zeroize(slice);
-        }
-        #[cfg(not(feature = "zeroize"))]
-        {
-            let dk_bytes = self.mlkem_dk.as_bytes();
-            let ptr = dk_bytes.as_ptr() as *mut u8;
-            let len = dk_bytes.len();
-            for i in 0..len {
-                unsafe { core::ptr::write_volatile(ptr.add(i), 0) };
-            }
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-        }
     }
 }
 
@@ -377,7 +368,7 @@ impl EncryptionPublicKey {
     /// encapsulate: generate an ephemeral shared secret + capsule.
     fn encapsulate<R>(&self, rng: &mut R) -> Result<(Capsule, SharedSecret), Error>
     where
-        R: rand_core::CryptoRng + rand_core::RngCore,
+        R: rand_core::CryptoRng + ?Sized,
     {
         let x_ephemeral = EphemeralSecret::random_from_rng(&mut *rng);
         let x_ephemeral_pk = X25519PublicKey::from(&x_ephemeral);
@@ -387,20 +378,19 @@ impl EncryptionPublicKey {
             return Err(Error::EncryptionFailed);
         }
 
-        let (mlkem_ct, mlkem_shared) = self.mlkem_ek.encapsulate(rng)
-            .map_err(|_| Error::EncryptionFailed)?;
+        let (mlkem_ct, mlkem_shared) = self.mlkem_ek.encapsulate_with_rng(rng);
 
         // ml-kem shared secret first (conservative ordering).
         // length-prefixed domain tag for consistency with crate-wide KDF design.
         let kem_tag = b"falconed-hybrid-kem";
         let combined = Sha512::new()
-            .chain_update(&[kem_tag.len() as u8])
+            .chain_update([kem_tag.len() as u8])
             .chain_update(kem_tag)
-            .chain_update(&mlkem_shared)
+            .chain_update(mlkem_shared)
             .chain_update(x_shared.as_bytes())
             .chain_update(x_ephemeral_pk.as_bytes())
             .chain_update(self.x25519.as_bytes())
-            .chain_update(self.mlkem_ek.as_bytes().as_slice())
+            .chain_update(self.mlkem_ek.to_bytes().as_slice())
             .chain_update(mlkem_ct.as_slice())
             .finalize();
 
@@ -421,12 +411,14 @@ impl EncryptionPublicKey {
     pub fn to_bytes(&self) -> [u8; ENCRYPTION_PUBLIC_KEY_SIZE] {
         let mut out = [0u8; ENCRYPTION_PUBLIC_KEY_SIZE];
         out[..X25519_PUBLIC_KEY_SIZE].copy_from_slice(self.x25519.as_bytes());
-        let ek_bytes = self.mlkem_ek.as_bytes();
-        out[X25519_PUBLIC_KEY_SIZE..].copy_from_slice(ek_bytes.as_slice());
+        out[X25519_PUBLIC_KEY_SIZE..].copy_from_slice(self.mlkem_ek.to_bytes().as_slice());
         out
     }
 
     /// deserialize an encryption public key from bytes.
+    ///
+    /// the ml-kem encapsulation key is validated, not merely decoded: a key
+    /// whose coefficients are not canonically reduced is rejected.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() != ENCRYPTION_PUBLIC_KEY_SIZE {
             return Err(Error::InvalidLength);
@@ -436,15 +428,10 @@ impl EncryptionPublicKey {
         x_bytes.copy_from_slice(&bytes[..X25519_PUBLIC_KEY_SIZE]);
         let x25519 = X25519PublicKey::from(x_bytes);
 
-        let ek_bytes = &bytes[X25519_PUBLIC_KEY_SIZE..];
-        let ek_encoded: &ml_kem::Encoded<MlKemEk> =
-            ek_bytes.try_into().map_err(|_| Error::InvalidLength)?;
-        let mlkem_ek = MlKemEk::from_bytes(ek_encoded);
-
-        // validate: re-encode and check round-trip consistency
-        if mlkem_ek.as_bytes() != *ek_encoded {
-            return Err(Error::InvalidLength);
-        }
+        let ek_key = Key::<MlKemEk>::try_from(&bytes[X25519_PUBLIC_KEY_SIZE..])
+            .map_err(|_| Error::InvalidLength)?;
+        let mlkem_ek =
+            <MlKemEk as TryKeyInit>::new(&ek_key).map_err(|_| Error::InvalidMlKemKey)?;
 
         Ok(Self { x25519, mlkem_ek })
     }
@@ -482,8 +469,8 @@ impl Capsule {
         x_bytes.copy_from_slice(&bytes[..X25519_PUBLIC_KEY_SIZE]);
         let x25519_ephemeral = X25519PublicKey::from(x_bytes);
 
-        let ct_bytes = &bytes[X25519_PUBLIC_KEY_SIZE..];
-        let mlkem_ciphertext = ct_bytes.try_into().map_err(|_| Error::InvalidLength)?;
+        let mlkem_ciphertext = MlKemCt::try_from(&bytes[X25519_PUBLIC_KEY_SIZE..])
+            .map_err(|_| Error::InvalidLength)?;
 
         Ok(Self {
             x25519_ephemeral,
@@ -540,6 +527,9 @@ impl EncryptedMessage {
 /// performs hybrid KEM (x25519 + ml-kem-768) to establish a shared secret,
 /// then encrypts the plaintext with ChaCha20-Poly1305.
 ///
+/// this provides **no sender authentication**: anyone with `recipient` can
+/// produce a message that opens correctly. see the module docs.
+///
 /// returns an [`EncryptedMessage`] containing everything the recipient needs to decrypt.
 pub fn seal<R>(
     rng: &mut R,
@@ -547,7 +537,7 @@ pub fn seal<R>(
     plaintext: &[u8],
 ) -> Result<EncryptedMessage, Error>
 where
-    R: rand_core::CryptoRng + rand_core::RngCore,
+    R: rand_core::CryptoRng + ?Sized,
 {
     let (capsule, secret) = recipient.encapsulate(rng)?;
 
@@ -561,8 +551,9 @@ where
         .map_err(|_| Error::InvalidLength)?;
     // secret is zeroized on drop
 
-    let nonce = Nonce::from_slice(&nonce_bytes);
-    let ciphertext = cipher.encrypt(nonce, plaintext)
+    let nonce = Nonce::try_from(&nonce_bytes[..]).map_err(|_| Error::InvalidLength)?;
+    let ciphertext = cipher
+        .encrypt(&nonce, plaintext)
         .map_err(|_| Error::EncryptionFailed)?;
 
     Ok(EncryptedMessage {
@@ -577,6 +568,9 @@ where
 ///
 /// decapsulates the hybrid KEM to recover the shared secret,
 /// verifies the key commitment, then decrypts with ChaCha20-Poly1305.
+///
+/// a successful return means only that *someone* encrypted this message to
+/// this viewing key — it says nothing about who. see the module docs.
 ///
 /// returns the plaintext on success.
 pub fn open(
@@ -595,17 +589,22 @@ pub fn open(
         .map_err(|_| Error::InvalidLength)?;
     // secret is zeroized on drop
 
-    let nonce = Nonce::from_slice(&message.nonce);
+    let nonce = Nonce::try_from(&message.nonce[..]).map_err(|_| Error::InvalidLength)?;
 
-    cipher.decrypt(nonce, message.ciphertext.as_slice())
+    cipher
+        .decrypt(&nonce, message.ciphertext.as_slice())
         .map_err(|_| Error::DecryptionFailed)
 }
 
 // --- tests ---
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
+
+    fn rng() -> impl rand_core::CryptoRng {
+        crate::os_rng()
+    }
 
     #[test]
     fn viewing_key_from_seed_deterministic() {
@@ -624,7 +623,7 @@ mod tests {
 
     #[test]
     fn seal_open_roundtrip() {
-        let mut rng = rand_core::OsRng;
+        let mut rng = rng();
         let seed = [42u8; SEED_SIZE];
         let vk = ViewingKey::from_seed(&seed);
         let epk = vk.encryption_public_key();
@@ -638,7 +637,7 @@ mod tests {
 
     #[test]
     fn seal_open_empty_message() {
-        let mut rng = rand_core::OsRng;
+        let mut rng = rng();
         let vk = ViewingKey::from_seed(&[11u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
 
@@ -649,7 +648,7 @@ mod tests {
 
     #[test]
     fn seal_wrong_viewing_key_fails() {
-        let mut rng = rand_core::OsRng;
+        let mut rng = rng();
         let vk1 = ViewingKey::from_seed(&[1u8; SEED_SIZE]);
         let vk2 = ViewingKey::from_seed(&[2u8; SEED_SIZE]);
         let epk = vk1.encryption_public_key();
@@ -658,6 +657,10 @@ mod tests {
         let result = open(&vk2, &encrypted);
         assert_eq!(result, Err(Error::DecryptionFailed));
     }
+
+
+
+
 
     #[test]
     fn signing_and_viewing_keys_independent() {
@@ -678,6 +681,20 @@ mod tests {
         assert_eq!(vk.to_bytes(), vk2.to_bytes());
     }
 
+    /// a viewing key that survives a serialization round-trip must still
+    /// decrypt — the seed must actually reconstruct the same expanded key.
+    #[test]
+    fn roundtripped_viewing_key_still_decrypts() {
+        let mut rng = rng();
+        let vk = ViewingKey::from_seed(&[55u8; SEED_SIZE]);
+        let epk = vk.encryption_public_key();
+        let encrypted = seal(&mut rng, &epk, b"survives").unwrap();
+
+        let vk2 = ViewingKey::from_bytes(&vk.to_bytes()).unwrap();
+        assert_eq!(open(&vk2, &encrypted).unwrap(), b"survives");
+        assert_eq!(vk2.encryption_public_key().to_bytes(), epk.to_bytes());
+    }
+
     #[test]
     fn serialization_roundtrip_encryption_public_key() {
         let vk = ViewingKey::from_seed(&[55u8; SEED_SIZE]);
@@ -689,7 +706,7 @@ mod tests {
 
     #[test]
     fn encrypted_message_serialization_roundtrip() {
-        let mut rng = rand_core::OsRng;
+        let mut rng = rng();
         let vk = ViewingKey::from_seed(&[33u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
 
@@ -715,7 +732,7 @@ mod tests {
 
     #[test]
     fn capsule_to_bytes_is_fixed_size() {
-        let mut rng = rand_core::OsRng;
+        let mut rng = rng();
         let vk = ViewingKey::from_seed(&[1u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
         let encrypted = seal(&mut rng, &epk, b"test").unwrap();
@@ -771,7 +788,7 @@ mod tests {
 
     #[test]
     fn from_bytes_rejects_truncated_capsule() {
-        let mut rng = rand_core::OsRng;
+        let mut rng = rng();
         let vk = ViewingKey::from_seed(&[55u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
         let encrypted = seal(&mut rng, &epk, b"test").unwrap();
@@ -789,11 +806,28 @@ mod tests {
         assert!(matches!(EncryptedMessage::from_bytes(&vec![0u8; min_size - 1]), Err(Error::InvalidLength)));
     }
 
+    /// a non-canonically encoded ml-kem encapsulation key must be rejected,
+    /// not silently reduced.
+    #[test]
+    fn from_bytes_rejects_noncanonical_mlkem_ek() {
+        let vk = ViewingKey::from_seed(&[55u8; SEED_SIZE]);
+        let mut bytes = vk.encryption_public_key().to_bytes();
+        // saturate the ml-kem ek coefficient region; canonical coefficients are
+        // reduced mod q = 3329, so all-ones cannot be canonical.
+        for b in bytes[X25519_PUBLIC_KEY_SIZE..ENCRYPTION_PUBLIC_KEY_SIZE - 32].iter_mut() {
+            *b = 0xff;
+        }
+        assert!(matches!(
+            EncryptionPublicKey::from_bytes(&bytes),
+            Err(Error::InvalidMlKemKey)
+        ));
+    }
+
     // --- tamper tests ---
 
     #[test]
     fn tampered_ciphertext_fails() {
-        let mut rng = rand_core::OsRng;
+        let mut rng = rng();
         let vk = ViewingKey::from_seed(&[44u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
 
@@ -807,7 +841,7 @@ mod tests {
 
     #[test]
     fn tampered_capsule_x25519_fails_decryption() {
-        let mut rng = rand_core::OsRng;
+        let mut rng = rng();
         let vk = ViewingKey::from_seed(&[66u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
 
@@ -820,7 +854,7 @@ mod tests {
 
     #[test]
     fn tampered_capsule_mlkem_fails_decryption() {
-        let mut rng = rand_core::OsRng;
+        let mut rng = rng();
         let vk = ViewingKey::from_seed(&[77u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
 
@@ -833,7 +867,7 @@ mod tests {
 
     #[test]
     fn tampered_key_commitment_fails() {
-        let mut rng = rand_core::OsRng;
+        let mut rng = rng();
         let vk = ViewingKey::from_seed(&[55u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
 
@@ -846,7 +880,7 @@ mod tests {
 
     #[test]
     fn tampered_nonce_fails_decryption() {
-        let mut rng = rand_core::OsRng;
+        let mut rng = rng();
         let vk = ViewingKey::from_seed(&[88u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
 
@@ -867,17 +901,44 @@ mod tests {
         let vk = ViewingKey::from_seed(&seed);
         let bytes = vk.to_bytes();
 
-        assert_eq!(&bytes[..8], &[0xa0, 0xd6, 0x6f, 0x42, 0xd6, 0x46, 0x5f, 0x6e]);
-        assert_eq!(&bytes[bytes.len() - 8..], &[0x2c, 0x8d, 0x50, 0x83, 0x7b, 0xb1, 0x34, 0xe6]);
+        assert_eq!(&bytes[..8], &PINNED_VIEWING_KEY_HEAD);
+        assert_eq!(&bytes[bytes.len() - 8..], &PINNED_VIEWING_KEY_TAIL);
 
         let epk = vk.encryption_public_key();
         let epk_bytes = epk.to_bytes();
-        assert_eq!(&epk_bytes[..8], &[0xf0, 0x3a, 0xda, 0xe7, 0x69, 0xad, 0x9c, 0x01]);
+        // x25519 public half
+        assert_eq!(&epk_bytes[..8], &PINNED_ENCRYPTION_PUBLIC_KEY_HEAD);
+        // ml-kem encapsulation key half — pinned separately so a change in the
+        // ml-kem branch alone cannot slip past the x25519 assertion above.
+        assert_eq!(
+            &epk_bytes[X25519_PUBLIC_KEY_SIZE..X25519_PUBLIC_KEY_SIZE + 8],
+            &PINNED_ENCRYPTION_PUBLIC_KEY_MLKEM_HEAD
+        );
     }
+
+    /// the ml-kem branch consumes the whole SHA-512 output as the FIPS 203
+    /// `(d || z)` seed. this pins that wiring: the serialized viewing key's
+    /// ml-kem half must be exactly `domain_kdf("falconed-mlkem", seed)`.
+    #[test]
+    fn mlkem_seed_is_the_domain_kdf_output() {
+        let seed = [0xABu8; SEED_SIZE];
+        let vk = ViewingKey::from_seed(&seed);
+        let expected = domain_kdf(b"falconed-mlkem", &seed);
+        assert_eq!(&vk.to_bytes()[X25519_SECRET_KEY_SIZE..], &expected[..]);
+    }
+
+    pub(super) const PINNED_VIEWING_KEY_HEAD: [u8; 8] =
+        [0xa0, 0xd6, 0x6f, 0x42, 0xd6, 0x46, 0x5f, 0x6e];
+    pub(super) const PINNED_VIEWING_KEY_TAIL: [u8; 8] =
+        [0x57, 0x20, 0x30, 0x69, 0xca, 0x4b, 0xfc, 0xa8];
+    pub(super) const PINNED_ENCRYPTION_PUBLIC_KEY_HEAD: [u8; 8] =
+        [0xf0, 0x3a, 0xda, 0xe7, 0x69, 0xad, 0x9c, 0x01];
+    pub(super) const PINNED_ENCRYPTION_PUBLIC_KEY_MLKEM_HEAD: [u8; 8] =
+        [0x73, 0xf9, 0x45, 0xde, 0xc3, 0x9a, 0x38, 0xb9];
 
     #[test]
     fn key_commitment_prevents_wrong_key_decrypt() {
-        let mut rng = rand_core::OsRng;
+        let mut rng = rng();
         let vk1 = ViewingKey::from_seed(&[1u8; SEED_SIZE]);
         let vk2 = ViewingKey::from_seed(&[2u8; SEED_SIZE]);
         let epk = vk1.encryption_public_key();

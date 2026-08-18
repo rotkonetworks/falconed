@@ -1,8 +1,11 @@
+[workspace]
+members = ["falconed-substrate"]
+
 [package]
 name = "falconed"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 description = "hybrid post-quantum signatures: ed25519 + falcon-512"
 repository = "https://github.com/rotkonetworks/falconed"
@@ -12,44 +15,61 @@ readme = "README.md"
 
 [features]
 default = ["std", "zeroize"]
-std = ["ed25519-dalek/std"]
+# `std` also brings in an OS entropy source (`getrandom`), which is what backs
+# `os_rng()` and the convenience `sign()` methods. bare-metal targets have no
+# such source, so those are unavailable under `--no-default-features`; use
+# `sign_with_rng()` and supply your own CryptoRng there.
+std = ["dep:getrandom"]
 serde = ["dep:serde", "ed25519-dalek/serde"]
-zeroize = ["dep:zeroize", "ed25519-dalek/zeroize"]
-# avx2 acceleration for falcon on x86_64
-simd = ["fn-dsa/shake256x4"]
+zeroize = ["dep:zeroize", "ed25519-dalek/zeroize", "ml-kem/zeroize", "x25519-dalek/zeroize"]
 # expose internal key components - use with caution
 hazmat = []
-# substrate sp_core::Pair integration
-substrate = ["std", "dep:sp-core", "dep:sp-runtime", "dep:sp-crypto-hashing", "dep:codec", "dep:scale-info"]
+
+# NOTE: there is deliberately no `simd`/`shake256x4` feature.
+# fn-dsa 0.3's `shake256x4` feature changed the seed -> key expansion inside
+# keygen_from_seed(), which silently changed every derived falcon key for the
+# same master seed. because cargo unifies features across the dependency graph,
+# any downstream crate enabling it would have rekeyed every falconed identity in
+# that build with no API change and no warning. AVX2 acceleration for keygen and
+# signing is enabled by default via runtime detection and is independent of it,
+# so there was nothing to gain by exposing it.
+# fn-dsa 0.4 removed the feature upstream; this note stays as a tripwire against
+# reintroducing an equivalent knob. see tests/derivation_stability.rs
 
 [dependencies]
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
-# pinned: key derivation depends on internal rng consumption patterns.
-# changing these versions may silently change derived keys from the same seed.
-# ALWAYS verify test vectors (deterministic_signing_keygen_test_vector,
-# deterministic_keygen_test_vector) before upgrading.
-ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["rand_core"] }
-fn-dsa = { version = "=0.3.0", default-features = false }
-ml-kem = { version = "=0.2.3", default-features = false }
+# pinned: key derivation depends on these crates' internal expansion of a
+# seed into key material. changing these versions may silently change derived
+# keys from the same seed. ALWAYS verify the pinned test vectors
+# (deterministic_signing_keygen_test_vector, deterministic_keygen_test_vector)
+# before upgrading, and treat any change as a breaking release.
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "signature"] }
+fn-dsa = { version = "=0.4.0", default-features = false }
+ml-kem = { version = "=0.3.2", default-features = false }
+# rand_chacha 0.3 is on the rand_core 0.6 trait ecosystem, which fn-dsa still
+# speaks. it feeds falcon keygen only; ml-kem now derives from a spec-defined
+# 64-byte (d||z) seed and needs no rng at all.
 rand_chacha = { version = "=0.3.1", default-features = false }
-rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
-sha2 = { version = "0.10", default-features = false }
-subtle = { version = "2", default-features = false }
-signature = { version = "2", default-features = false, features = ["rand_core"] }
-x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
+# fn-dsa 0.4 is still on rand_core 0.6 while the dalek/ml-kem stack has moved to
+# 0.10. we expose 0.10 publicly and bridge to 0.6 internally (see rng::FnDsaRng).
+rand_core_06 = { package = "rand_core", version = "0.6", default-features = false }
 
-codec = { package = "parity-scale-codec", version = "3.6", default-features = false, optional = true }
-scale-info = { version = "2", default-features = false, optional = true }
+# not derivation-critical
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+getrandom = { version = "0.4", default-features = false, features = ["sys_rng"], optional = true }
+rand_core = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+subtle = { version = "2", default-features = false }
+signature = { version = "3", default-features = false, features = ["rand_core"] }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "precomputed-tables"] }
+
 serde = { version = "1", default-features = false, features = ["derive"], optional = true }
-sp-core = { version = "34", default-features = false, features = ["full_crypto", "std"], optional = true }
-sp-runtime = { version = "39", default-features = false, features = ["std"], optional = true }
-sp-crypto-hashing = { version = "0.1", default-features = false, optional = true }
-zeroize = { version = "1.7", default-features = false, optional = true }
+zeroize = { version = "1.8", default-features = false, optional = true }
 
 [dev-dependencies]
-rand = "0.8"
-hex-literal = "0.4"
-criterion = "0.5"
+rand = "0.9"
+sha2 = "0.11"
+hex-literal = "1"
+criterion = "0.7"
 proptest = "1.4"
 
 [[bench]]
