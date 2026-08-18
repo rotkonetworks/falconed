@@ -364,8 +364,8 @@ fn into_keys_signing_still_works() {
     assert!(vk.verify(b"post-consume", &sig).is_ok());
 
     let epk = viewing.encryption_public_key();
-    let encrypted = encryption::seal(&mut os_rng(), &epk, b"still works").unwrap();
-    let decrypted = encryption::open(&viewing, &encrypted).unwrap();
+    let encrypted = encryption::seal(&mut os_rng(), &epk, b"still works", b"").unwrap();
+    let decrypted = encryption::open(&viewing, &encrypted, b"").unwrap();
     assert_eq!(&decrypted, b"still works");
 }
 
@@ -412,14 +412,14 @@ fn encryption_ind_cpa() {
     let vk = ViewingKey::from_seed(&[0x20; 32]);
     let epk = vk.encryption_public_key();
 
-    let ct1 = encryption::seal(&mut os_rng(), &epk, b"same plaintext").unwrap();
-    let ct2 = encryption::seal(&mut os_rng(), &epk, b"same plaintext").unwrap();
+    let ct1 = encryption::seal(&mut os_rng(), &epk, b"same plaintext", b"").unwrap();
+    let ct2 = encryption::seal(&mut os_rng(), &epk, b"same plaintext", b"").unwrap();
 
     assert_ne!(ct1.to_bytes(), ct2.to_bytes(), "two encryptions of the same plaintext must differ");
 
     // both must decrypt correctly
-    assert_eq!(encryption::open(&vk, &ct1).unwrap(), b"same plaintext");
-    assert_eq!(encryption::open(&vk, &ct2).unwrap(), b"same plaintext");
+    assert_eq!(encryption::open(&vk, &ct1, b"").unwrap(), b"same plaintext");
+    assert_eq!(encryption::open(&vk, &ct2, b"").unwrap(), b"same plaintext");
 }
 
 /// invisible salamander resistance: a ciphertext must not decrypt to valid
@@ -430,10 +430,10 @@ fn invisible_salamander_resistance() {
     let vk2 = ViewingKey::from_seed(&[0x22; 32]);
     let epk1 = vk1.encryption_public_key();
 
-    let encrypted = encryption::seal(&mut os_rng(), &epk1, b"only for vk1").unwrap();
+    let encrypted = encryption::seal(&mut os_rng(), &epk1, b"only for vk1", b"").unwrap();
 
     // vk2 must fail to decrypt
-    let result = encryption::open(&vk2, &encrypted);
+    let result = encryption::open(&vk2, &encrypted, b"");
     assert!(result.is_err(), "decryption with wrong key must fail");
 }
 
@@ -443,7 +443,7 @@ fn invisible_salamander_resistance() {
 fn encrypted_message_tamper_systematic() {
     let vk = ViewingKey::from_seed(&[0x23; 32]);
     let epk = vk.encryption_public_key();
-    let encrypted = encryption::seal(&mut os_rng(), &epk, b"tamper target").unwrap();
+    let encrypted = encryption::seal(&mut os_rng(), &epk, b"tamper target", b"").unwrap();
     let original = encrypted.to_bytes();
     let capsule_size: usize = CAPSULE_SIZE;
     let nonce_offset = capsule_size;
@@ -468,7 +468,7 @@ fn encrypted_message_tamper_systematic() {
 
         if let Ok(msg) = EncryptedMessage::from_bytes(&tampered) {
             assert!(
-                encryption::open(&vk, &msg).is_err(),
+                encryption::open(&vk, &msg, b"").is_err(),
                 "decryption succeeded after tampering with {}",
                 name
             );
@@ -483,8 +483,8 @@ fn large_plaintext_roundtrip() {
     let epk = vk.encryption_public_key();
     let plaintext: Vec<u8> = (0..1_048_576).map(|i| (i & 0xFF) as u8).collect();
 
-    let encrypted = encryption::seal(&mut os_rng(), &epk, &plaintext).unwrap();
-    let decrypted = encryption::open(&vk, &encrypted).unwrap();
+    let encrypted = encryption::seal(&mut os_rng(), &epk, &plaintext, b"").unwrap();
+    let decrypted = encryption::open(&vk, &encrypted, b"").unwrap();
     assert_eq!(decrypted, plaintext);
 }
 
@@ -495,8 +495,8 @@ fn all_zero_plaintext() {
     let epk = vk.encryption_public_key();
     let plaintext = vec![0u8; 256];
 
-    let encrypted = encryption::seal(&mut os_rng(), &epk, &plaintext).unwrap();
-    let decrypted = encryption::open(&vk, &encrypted).unwrap();
+    let encrypted = encryption::seal(&mut os_rng(), &epk, &plaintext, b"").unwrap();
+    let decrypted = encryption::open(&vk, &encrypted, b"").unwrap();
     assert_eq!(decrypted, plaintext);
 }
 
@@ -506,8 +506,8 @@ fn single_byte_plaintext() {
     let vk = ViewingKey::from_seed(&[0x26; 32]);
     let epk = vk.encryption_public_key();
 
-    let encrypted = encryption::seal(&mut os_rng(), &epk, &[0x42]).unwrap();
-    let decrypted = encryption::open(&vk, &encrypted).unwrap();
+    let encrypted = encryption::seal(&mut os_rng(), &epk, &[0x42], b"").unwrap();
+    let decrypted = encryption::open(&vk, &encrypted, b"").unwrap();
     assert_eq!(decrypted, vec![0x42]);
 }
 
@@ -538,10 +538,10 @@ fn cross_hierarchy_encrypt_decrypt() {
 
     // encrypt to the public key from the spending key
     let epk = spending.encryption_public_key();
-    let encrypted = encryption::seal(&mut os_rng(), &epk, b"hierarchy").unwrap();
+    let encrypted = encryption::seal(&mut os_rng(), &epk, b"hierarchy", b"").unwrap();
 
     // decrypt with the viewing key from the FVK
-    let decrypted = encryption::open(fvk.viewing_key(), &encrypted).unwrap();
+    let decrypted = encryption::open(fvk.viewing_key(), &encrypted, b"").unwrap();
     assert_eq!(&decrypted, b"hierarchy");
 }
 
@@ -659,7 +659,7 @@ fn serialization_canonicality_full_viewing_key() {
 fn serialization_canonicality_capsule() {
     let vk = ViewingKey::from_seed(&[0x36; 32]);
     let epk = vk.encryption_public_key();
-    let encrypted = encryption::seal(&mut os_rng(), &epk, b"capsule test").unwrap();
+    let encrypted = encryption::seal(&mut os_rng(), &epk, b"capsule test", b"").unwrap();
     let bytes = encrypted.to_bytes();
     let msg2 = EncryptedMessage::from_bytes(&bytes).unwrap();
     assert_eq!(bytes, msg2.to_bytes());
@@ -977,9 +977,9 @@ fn cross_seed_decryption_fails() {
         let vk_b = ViewingKey::from_seed(&[i + 100; 32]);
         let epk_a = vk_a.encryption_public_key();
 
-        let encrypted = encryption::seal(&mut os_rng(), &epk_a, b"secret").unwrap();
+        let encrypted = encryption::seal(&mut os_rng(), &epk_a, b"secret", b"").unwrap();
         assert!(
-            encryption::open(&vk_b, &encrypted).is_err(),
+            encryption::open(&vk_b, &encrypted, b"").is_err(),
             "cross-seed decryption succeeded for seed {} vs {}",
             i, i + 100
         );
@@ -1000,7 +1000,7 @@ fn encrypted_message_wire_format() {
     let epk = vk.encryption_public_key();
     let plaintext = b"wire format test";
 
-    let encrypted = encryption::seal(&mut os_rng(), &epk, plaintext).unwrap();
+    let encrypted = encryption::seal(&mut os_rng(), &epk, plaintext, b"").unwrap();
     let wire = encrypted.to_bytes();
 
     // minimum size: capsule + nonce + key_commitment + tag
@@ -1013,7 +1013,7 @@ fn encrypted_message_wire_format() {
 
     // must roundtrip through serialization
     let msg2 = EncryptedMessage::from_bytes(&wire).unwrap();
-    let decrypted = encryption::open(&vk, &msg2).unwrap();
+    let decrypted = encryption::open(&vk, &msg2, b"").unwrap();
     assert_eq!(&decrypted, plaintext);
 }
 
@@ -1022,7 +1022,7 @@ fn encrypted_message_wire_format() {
 fn encrypted_message_truncation_rejected() {
     let vk = ViewingKey::from_seed(&[0x71; 32]);
     let epk = vk.encryption_public_key();
-    let encrypted = encryption::seal(&mut os_rng(), &epk, b"trunc").unwrap();
+    let encrypted = encryption::seal(&mut os_rng(), &epk, b"trunc", b"").unwrap();
     let wire = encrypted.to_bytes();
 
     let min_size = CAPSULE_SIZE + 12 + 32 + 16;
@@ -1101,8 +1101,8 @@ mod proptests {
         fn any_seed_encrypt_decrypt(seed in any::<[u8; 32]>()) {
             let vk = ViewingKey::from_seed(&seed);
             let epk = vk.encryption_public_key();
-            let encrypted = encryption::seal(&mut os_rng(), &epk, b"proptest enc").unwrap();
-            let decrypted = encryption::open(&vk, &encrypted).unwrap();
+            let encrypted = encryption::seal(&mut os_rng(), &epk, b"proptest enc", b"").unwrap();
+            let decrypted = encryption::open(&vk, &encrypted, b"").unwrap();
             prop_assert_eq!(&decrypted, b"proptest enc");
         }
 
@@ -1120,8 +1120,8 @@ mod proptests {
         fn any_message_encrypt_decrypt(msg in prop::collection::vec(any::<u8>(), 0..4096)) {
             let vk = ViewingKey::from_seed(&[0xEE; 32]);
             let epk = vk.encryption_public_key();
-            let encrypted = encryption::seal(&mut os_rng(), &epk, &msg).unwrap();
-            let decrypted = encryption::open(&vk, &encrypted).unwrap();
+            let encrypted = encryption::seal(&mut os_rng(), &epk, &msg, b"").unwrap();
+            let decrypted = encryption::open(&vk, &encrypted, b"").unwrap();
             prop_assert_eq!(decrypted, msg);
         }
 
@@ -1194,10 +1194,10 @@ mod proptests {
         ) {
             let vk = ViewingKey::from_seed(&[0xFF; 32]);
             let epk = vk.encryption_public_key();
-            let encrypted = encryption::seal(&mut os_rng(), &epk, &plaintext).unwrap();
+            let encrypted = encryption::seal(&mut os_rng(), &epk, &plaintext, b"").unwrap();
             let wire = encrypted.to_bytes();
             let msg2 = EncryptedMessage::from_bytes(&wire).unwrap();
-            let decrypted = encryption::open(&vk, &msg2).unwrap();
+            let decrypted = encryption::open(&vk, &msg2, b"").unwrap();
             prop_assert_eq!(decrypted, plaintext);
         }
     }

@@ -51,10 +51,10 @@ impl VerifyingKey {
     /// use [`verify_fast`](Self::verify_fast) if you need early-exit
     /// behaviour on public-input-only paths where timing is irrelevant.
     pub fn verify(&self, msg: &[u8], sig: &Signature) -> Result<(), Error> {
-        use ed25519_dalek::Verifier;
-
         let ed_msg = crate::tagged_message(crate::ED25519_DOMAIN_TAG, msg);
-        let ed_ok = self.ed25519.verify(&ed_msg, sig.ed25519()).is_ok();
+        // verify_strict, not verify: rejects small-order and non-canonically
+        // encoded A/R. see the note on `from_bytes` for why that matters here.
+        let ed_ok = self.ed25519.verify_strict(&ed_msg, sig.ed25519()).is_ok();
 
         let falcon_ok = FnDsaVerifyingKey::decode(&self.falcon_pk)
             .map(|vk: VerifyingKey512| vk.verify(sig.falcon(), &crate::FALCON_DOMAIN_CTX, &HASH_ID_RAW, msg))
@@ -77,11 +77,9 @@ impl VerifyingKey {
     /// prefer [`verify`](Self::verify) unless you have measured that
     /// verification is a bottleneck.
     pub fn verify_fast(&self, msg: &[u8], sig: &Signature) -> Result<(), Error> {
-        use ed25519_dalek::Verifier;
-
         let ed_msg = crate::tagged_message(crate::ED25519_DOMAIN_TAG, msg);
         self.ed25519
-            .verify(&ed_msg, sig.ed25519())
+            .verify_strict(&ed_msg, sig.ed25519())
             .map_err(|_| Error::VerificationFailed)?;
 
         let falcon_vk: VerifyingKey512 = FnDsaVerifyingKey::decode(&self.falcon_pk)
@@ -113,6 +111,13 @@ impl VerifyingKey {
     }
 
     /// deserialize a verifying key from bytes.
+    ///
+    /// rejects small-order ed25519 public keys. a small-order `A` makes the
+    /// ed25519 half of the hybrid vacuous — signatures verify under it
+    /// regardless of the secret — which would let a party who registers such a
+    /// key claim the "must break both schemes" guarantee without holding an
+    /// ed25519 secret at all. keys are chosen by whoever registers them, so
+    /// this has to be enforced at parse time rather than assumed.
     pub fn from_bytes(bytes: &[u8; VERIFYING_KEY_SIZE]) -> Result<Self, Error> {
         let ed_bytes: [u8; ED25519_PUBLIC_KEY_SIZE] = bytes[..ED25519_PUBLIC_KEY_SIZE]
             .try_into()
@@ -120,6 +125,10 @@ impl VerifyingKey {
 
         let ed25519 =
             Ed25519VerifyingKey::from_bytes(&ed_bytes).map_err(|_| Error::InvalidEd25519Key)?;
+
+        if ed25519.is_weak() {
+            return Err(Error::WeakEd25519Key);
+        }
 
         let mut falcon_pk = [0u8; FALCON_PUBLIC_KEY_SIZE];
         falcon_pk.copy_from_slice(&bytes[ED25519_PUBLIC_KEY_SIZE..]);

@@ -29,10 +29,11 @@
 //! let fvk = sk.full_viewing_key().unwrap();
 //! assert!(fvk.verify(b"hello", &sig).is_ok());
 //!
-//! // encrypt to this identity
+//! // encrypt to this identity. the last argument is associated data:
+//! // authenticated, not encrypted, and required to match on open.
 //! let epk = fvk.encryption_public_key();
-//! let encrypted = encryption::seal(&mut os_rng(), &epk, b"secret").unwrap();
-//! let plaintext = encryption::open(fvk.viewing_key(), &encrypted).unwrap();
+//! let encrypted = encryption::seal(&mut os_rng(), &epk, b"secret", b"ctx").unwrap();
+//! let plaintext = encryption::open(fvk.viewing_key(), &encrypted, b"ctx").unwrap();
 //! assert_eq!(&plaintext, b"secret");
 //! ```
 //!

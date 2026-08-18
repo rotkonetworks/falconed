@@ -11,6 +11,11 @@ pub enum Error {
     VerificationFailed,
     /// invalid ed25519 key bytes.
     InvalidEd25519Key,
+    /// ed25519 public key is of small order.
+    ///
+    /// such a key would make the ed25519 half of the hybrid signature vacuous,
+    /// so it is rejected at parse time rather than accepted and relied upon.
+    WeakEd25519Key,
     /// invalid falcon key bytes.
     InvalidFalconKey,
     /// invalid ml-kem key bytes (non-canonical encoding).
@@ -30,6 +35,7 @@ impl fmt::Display for Error {
         match self {
             Error::VerificationFailed => write!(f, "signature verification failed"),
             Error::InvalidEd25519Key => write!(f, "invalid ed25519 key"),
+            Error::WeakEd25519Key => write!(f, "ed25519 key is of small order"),
             Error::InvalidFalconKey => write!(f, "invalid falcon key"),
             Error::InvalidMlKemKey => write!(f, "invalid ml-kem key"),
             Error::InvalidSignature => write!(f, "invalid signature"),

@@ -1344,6 +1344,7 @@ name = "falconed-substrate"
 version = "0.1.0"
 dependencies = [
  "falconed",
+ "log",
  "parity-scale-codec",
  "rand_core 0.9.5",
  "scale-info",

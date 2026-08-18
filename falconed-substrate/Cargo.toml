@@ -25,6 +25,7 @@ std = [
     "sp-core/std",
     "sp-runtime/std",
     "sp-crypto-hashing/std",
+    "log/std",
 ]
 
 [dependencies]
@@ -35,6 +36,7 @@ scale-info = { version = "2", default-features = false, features = ["derive"] }
 sp-core = { version = "43", default-features = false, features = ["full_crypto"] }
 sp-runtime = { version = "48", default-features = false }
 sp-crypto-hashing = { version = "0.1", default-features = false }
+log = { version = "0.4", default-features = false }
 zeroize = { version = "1.8", default-features = false }
 
 [dev-dependencies]

@@ -288,21 +288,26 @@ impl sp_runtime::traits::Verify for Signature {
     /// runtimes MUST use [`Pair::verify_with_public`] instead, resolving
     /// `AccountId32` → `Public` from on-chain storage before verifying.
     ///
-    /// # panics
-    ///
-    /// always panics. this is intentional: a silent `false` would cause
-    /// valid transactions to be silently rejected with no diagnostic.
-    /// a panic makes the misuse immediately visible during development.
+    /// this always returns `false`, and logs at error level. an earlier
+    /// version panicked here to make the misuse loud during development, but
+    /// `Verify::verify` is the path substrate takes when checking signed
+    /// extrinsics: a panic inside the runtime would halt block production, and
+    /// any unprivileged user could trigger it by submitting a transaction.
+    /// failing closed and logging keeps the diagnostic without handing out a
+    /// remote halt.
     fn verify<L: sp_runtime::traits::Lazy<[u8]>>(
         &self,
         _msg: L,
         _signer: &sp_core::crypto::AccountId32,
     ) -> bool {
-        panic!(
-            "falconed_substrate::Signature::verify() cannot verify from AccountId32. \
-             Use Pair::verify_with_public() with the full Public key instead. \
-             See the crate docs for the correct verification path."
+        log::error!(
+            target: "falconed",
+            "Signature::verify() cannot verify from AccountId32: falconed needs the \
+             full {PUBLIC_IDENTITY_SIZE}-byte Public key, which is not recoverable from \
+             its blake2 hash. Resolve AccountId32 -> Public from storage and call \
+             Pair::verify_with_public(). Rejecting this signature."
         );
+        false
     }
 }
 
@@ -459,6 +464,23 @@ mod tests {
     use alloc::vec;
     use sp_core::crypto::Pair as PairT;
 
+    /// `Verify::verify` must fail closed, never panic: it is the path substrate
+    /// takes for signed extrinsics, and a panic there is a remote halt.
+    #[test]
+    fn verify_from_account_id_returns_false_and_does_not_panic() {
+        use sp_runtime::traits::Verify;
+
+        let (pair, _) = Pair::generate();
+        let msg = b"anyone can submit this".to_vec();
+        let sig = pair.sign(&msg);
+
+        // even a genuinely valid signature is rejected through this path,
+        // because the account id alone cannot yield the public key.
+        assert!(!sig.verify(&msg[..], &pair.account_id()));
+        // ...while the correct path accepts it.
+        assert!(Pair::verify_with_public(&sig, &msg, &pair.public()));
+    }
+
     #[test]
     fn generate_sign_verify() {
         let (pair, _seed) = Pair::generate();
@@ -545,8 +567,8 @@ mod tests {
         let viewing = spending.viewing_key();
 
         let mut rng = falconed::os_rng();
-        let encrypted = falconed::encryption::seal(&mut rng, &epk, b"hello chain").unwrap();
-        let decrypted = falconed::encryption::open(viewing, &encrypted).unwrap();
+        let encrypted = falconed::encryption::seal(&mut rng, &epk, b"hello chain", b"").unwrap();
+        let decrypted = falconed::encryption::open(viewing, &encrypted, b"").unwrap();
         assert_eq!(&decrypted, b"hello chain");
     }
 }

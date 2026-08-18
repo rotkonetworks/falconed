@@ -222,8 +222,8 @@ impl signature::Signer<Signature> for SpendingKey {
 ///
 /// // encrypt + decrypt
 /// let epk = fvk.encryption_public_key();
-/// let encrypted = encryption::seal(&mut os_rng(), &epk, b"secret").unwrap();
-/// let plaintext = encryption::open(fvk.viewing_key(), &encrypted).unwrap();
+/// let encrypted = encryption::seal(&mut os_rng(), &epk, b"secret", b"").unwrap();
+/// let plaintext = encryption::open(fvk.viewing_key(), &encrypted, b"").unwrap();
 /// assert_eq!(&plaintext, b"secret");
 /// ```
 pub struct FullViewingKey {
@@ -349,8 +349,8 @@ mod tests {
 
         let epk = fvk.encryption_public_key();
         let plaintext = b"post-quantum secrets";
-        let encrypted = encryption::seal(&mut rng, &epk, plaintext).unwrap();
-        let decrypted = encryption::open(fvk.viewing_key(), &encrypted).unwrap();
+        let encrypted = encryption::seal(&mut rng, &epk, plaintext, b"").unwrap();
+        let decrypted = encryption::open(fvk.viewing_key(), &encrypted, b"").unwrap();
 
         assert_eq!(&decrypted, plaintext);
     }
@@ -452,7 +452,7 @@ mod tests {
         let fvk1 = sk1.full_viewing_key().unwrap();
         let fvk2 = sk2.full_viewing_key().unwrap();
 
-        let encrypted = encryption::seal(&mut rng, &fvk1.encryption_public_key(), b"private").unwrap();
-        assert!(encryption::open(fvk2.viewing_key(), &encrypted).is_err());
+        let encrypted = encryption::seal(&mut rng, &fvk1.encryption_public_key(), b"private", b"").unwrap();
+        assert!(encryption::open(fvk2.viewing_key(), &encrypted, b"").is_err());
     }
 }

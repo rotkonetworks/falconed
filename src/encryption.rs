@@ -43,6 +43,12 @@
 //! it. if you need to know the sender, sign the plaintext with a
 //! [`SigningKey`](crate::SigningKey) and encrypt the signed blob.
 //!
+//! **associated data**: [`seal`] and [`open`] take an `aad` argument that is
+//! authenticated but not encrypted. use it to bind a ciphertext to its
+//! context — recipient identity, message type, protocol version, sequence
+//! number — so a ciphertext valid in one context cannot be replayed into
+//! another. pass `&[]` if you have no such context.
+//!
 //! **KEM combiner**: the hybrid KEM combiner hashes both shared secrets together
 //! with full transcript binding (all public keys and ciphertexts) to ensure both
 //! components contribute to the final shared secret. the ml-kem shared secret
@@ -50,7 +56,8 @@
 //!
 //! **key commitment**: encrypted messages include a key commitment tag that
 //! prevents invisible salamander attacks (where a single ciphertext decrypts
-//! to different plaintexts under different keys).
+//! to different plaintexts under different keys). the commitment covers the
+//! aad as well, so context confusion is caught before the AEAD runs.
 //!
 //! **small-order rejection**: x25519 DH results are checked for contributory
 //! behaviour. small-order ephemeral keys that would zero out the x25519
@@ -70,7 +77,7 @@ use crate::error::Error;
 use crate::SEED_SIZE;
 
 use alloc::vec::Vec;
-use chacha20poly1305::aead::{Aead, KeyInit as AeadKeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit as AeadKeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use ml_kem::array::typenum::Unsigned;
 use ml_kem::kem::{
@@ -166,9 +173,12 @@ fn domain_kdf(tag: &[u8], input: &[u8]) -> [u8; 64] {
 
 /// compute a key commitment tag.
 ///
-/// binds the shared secret, nonce, and capsule to prevent invisible
-/// salamander attacks where a single ciphertext decrypts to different
-/// plaintexts under different keys.
+/// binds the shared secret, nonce, capsule, and associated data to prevent
+/// invisible salamander attacks where a single ciphertext decrypts to
+/// different plaintexts under different keys.
+///
+/// the aad is length-prefixed so that `aad || ciphertext` framings cannot be
+/// shifted against each other.
 ///
 /// uses length-prefixed domain tag for consistency with the rest of the
 /// KDF constructions in this crate.
@@ -176,6 +186,7 @@ fn key_commitment(
     shared_secret: &[u8; SHARED_SECRET_SIZE],
     nonce: &[u8; NONCE_SIZE],
     capsule_bytes: &[u8; CAPSULE_SIZE],
+    aad: &[u8],
 ) -> [u8; KEY_COMMITMENT_SIZE] {
     let tag = b"falconed-key-commit";
     let hash = Sha512::new()
@@ -184,6 +195,8 @@ fn key_commitment(
         .chain_update(shared_secret)
         .chain_update(nonce)
         .chain_update(capsule_bytes)
+        .chain_update((aad.len() as u64).to_le_bytes())
+        .chain_update(aad)
         .finalize();
     let mut out = [0u8; KEY_COMMITMENT_SIZE];
     out.copy_from_slice(&hash[..KEY_COMMITMENT_SIZE]);
@@ -236,6 +249,9 @@ pub struct Capsule {
 /// the capsule contains the hybrid KEM material (x25519 ephemeral pk + ml-kem ciphertext).
 /// the recipient decapsulates to recover the shared secret, verifies the key commitment,
 /// then decrypts with ChaCha20-Poly1305.
+///
+/// the associated data passed to [`seal`] is authenticated but not carried in
+/// this structure — the recipient must supply the same `aad` to [`open`].
 pub struct EncryptedMessage {
     capsule: Capsule,
     nonce: [u8; NONCE_SIZE],
@@ -527,6 +543,11 @@ impl EncryptedMessage {
 /// performs hybrid KEM (x25519 + ml-kem-768) to establish a shared secret,
 /// then encrypts the plaintext with ChaCha20-Poly1305.
 ///
+/// `aad` is authenticated but not encrypted, and is not carried in the
+/// returned message — [`open`] must be given the same value. use it to bind
+/// the ciphertext to its context (recipient, message type, protocol version,
+/// sequence number). pass `&[]` if there is no context to bind.
+///
 /// this provides **no sender authentication**: anyone with `recipient` can
 /// produce a message that opens correctly. see the module docs.
 ///
@@ -535,6 +556,7 @@ pub fn seal<R>(
     rng: &mut R,
     recipient: &EncryptionPublicKey,
     plaintext: &[u8],
+    aad: &[u8],
 ) -> Result<EncryptedMessage, Error>
 where
     R: rand_core::CryptoRng + ?Sized,
@@ -545,7 +567,7 @@ where
     rng.fill_bytes(&mut nonce_bytes);
 
     let capsule_bytes = capsule.to_bytes();
-    let kc = key_commitment(&secret.0, &nonce_bytes, &capsule_bytes);
+    let kc = key_commitment(&secret.0, &nonce_bytes, &capsule_bytes, aad);
 
     let cipher = ChaCha20Poly1305::new_from_slice(&secret.0)
         .map_err(|_| Error::InvalidLength)?;
@@ -553,7 +575,7 @@ where
 
     let nonce = Nonce::try_from(&nonce_bytes[..]).map_err(|_| Error::InvalidLength)?;
     let ciphertext = cipher
-        .encrypt(&nonce, plaintext)
+        .encrypt(&nonce, Payload { msg: plaintext, aad })
         .map_err(|_| Error::EncryptionFailed)?;
 
     Ok(EncryptedMessage {
@@ -569,6 +591,9 @@ where
 /// decapsulates the hybrid KEM to recover the shared secret,
 /// verifies the key commitment, then decrypts with ChaCha20-Poly1305.
 ///
+/// `aad` must be byte-identical to the value passed to [`seal`], otherwise
+/// decryption fails.
+///
 /// a successful return means only that *someone* encrypted this message to
 /// this viewing key — it says nothing about who. see the module docs.
 ///
@@ -576,11 +601,12 @@ where
 pub fn open(
     viewing_key: &ViewingKey,
     message: &EncryptedMessage,
+    aad: &[u8],
 ) -> Result<Vec<u8>, Error> {
     let secret = viewing_key.decapsulate(&message.capsule)?;
 
     let capsule_bytes = message.capsule.to_bytes();
-    let expected_kc = key_commitment(&secret.0, &message.nonce, &capsule_bytes);
+    let expected_kc = key_commitment(&secret.0, &message.nonce, &capsule_bytes, aad);
     if expected_kc.ct_eq(&message.key_commitment).unwrap_u8() != 1 {
         return Err(Error::DecryptionFailed);
     }
@@ -592,7 +618,7 @@ pub fn open(
     let nonce = Nonce::try_from(&message.nonce[..]).map_err(|_| Error::InvalidLength)?;
 
     cipher
-        .decrypt(&nonce, message.ciphertext.as_slice())
+        .decrypt(&nonce, Payload { msg: message.ciphertext.as_slice(), aad })
         .map_err(|_| Error::DecryptionFailed)
 }
 
@@ -629,8 +655,8 @@ mod tests {
         let epk = vk.encryption_public_key();
 
         let plaintext = b"post-quantum hello world";
-        let encrypted = seal(&mut rng, &epk, plaintext).unwrap();
-        let decrypted = open(&vk, &encrypted).unwrap();
+        let encrypted = seal(&mut rng, &epk, plaintext, b"").unwrap();
+        let decrypted = open(&vk, &encrypted, b"").unwrap();
 
         assert_eq!(&decrypted, plaintext);
     }
@@ -641,8 +667,8 @@ mod tests {
         let vk = ViewingKey::from_seed(&[11u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
 
-        let encrypted = seal(&mut rng, &epk, b"").unwrap();
-        let decrypted = open(&vk, &encrypted).unwrap();
+        let encrypted = seal(&mut rng, &epk, b"", b"").unwrap();
+        let decrypted = open(&vk, &encrypted, b"").unwrap();
         assert!(decrypted.is_empty());
     }
 
@@ -653,14 +679,57 @@ mod tests {
         let vk2 = ViewingKey::from_seed(&[2u8; SEED_SIZE]);
         let epk = vk1.encryption_public_key();
 
-        let encrypted = seal(&mut rng, &epk, b"secret").unwrap();
-        let result = open(&vk2, &encrypted);
+        let encrypted = seal(&mut rng, &epk, b"secret", b"").unwrap();
+        let result = open(&vk2, &encrypted, b"");
         assert_eq!(result, Err(Error::DecryptionFailed));
     }
 
+    // --- aad ---
 
+    #[test]
+    fn aad_roundtrip() {
+        let mut rng = rng();
+        let vk = ViewingKey::from_seed(&[9u8; SEED_SIZE]);
+        let epk = vk.encryption_public_key();
 
+        let encrypted = seal(&mut rng, &epk, b"bound", b"context-v1").unwrap();
+        let decrypted = open(&vk, &encrypted, b"context-v1").unwrap();
+        assert_eq!(&decrypted, b"bound");
+    }
 
+    #[test]
+    fn aad_mismatch_fails() {
+        let mut rng = rng();
+        let vk = ViewingKey::from_seed(&[9u8; SEED_SIZE]);
+        let epk = vk.encryption_public_key();
+
+        let encrypted = seal(&mut rng, &epk, b"bound", b"context-v1").unwrap();
+        assert_eq!(open(&vk, &encrypted, b"context-v2"), Err(Error::DecryptionFailed));
+        assert_eq!(open(&vk, &encrypted, b""), Err(Error::DecryptionFailed));
+    }
+
+    #[test]
+    fn aad_absent_then_present_fails() {
+        let mut rng = rng();
+        let vk = ViewingKey::from_seed(&[9u8; SEED_SIZE]);
+        let epk = vk.encryption_public_key();
+
+        let encrypted = seal(&mut rng, &epk, b"unbound", b"").unwrap();
+        assert_eq!(open(&vk, &encrypted, b"ctx"), Err(Error::DecryptionFailed));
+    }
+
+    /// the aad length prefix must prevent a boundary shift: "ab" || "c" and
+    /// "a" || "bc" must not commit to the same value.
+    #[test]
+    fn aad_length_prefix_prevents_boundary_shift() {
+        let secret = [7u8; SHARED_SECRET_SIZE];
+        let nonce = [1u8; NONCE_SIZE];
+        let capsule = [2u8; CAPSULE_SIZE];
+        assert_ne!(
+            key_commitment(&secret, &nonce, &capsule, b"ab"),
+            key_commitment(&secret, &nonce, &capsule, b"a"),
+        );
+    }
 
     #[test]
     fn signing_and_viewing_keys_independent() {
@@ -688,10 +757,10 @@ mod tests {
         let mut rng = rng();
         let vk = ViewingKey::from_seed(&[55u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
-        let encrypted = seal(&mut rng, &epk, b"survives").unwrap();
+        let encrypted = seal(&mut rng, &epk, b"survives", b"aad").unwrap();
 
         let vk2 = ViewingKey::from_bytes(&vk.to_bytes()).unwrap();
-        assert_eq!(open(&vk2, &encrypted).unwrap(), b"survives");
+        assert_eq!(open(&vk2, &encrypted, b"aad").unwrap(), b"survives");
         assert_eq!(vk2.encryption_public_key().to_bytes(), epk.to_bytes());
     }
 
@@ -711,10 +780,10 @@ mod tests {
         let epk = vk.encryption_public_key();
 
         let plaintext = b"roundtrip through bytes";
-        let encrypted = seal(&mut rng, &epk, plaintext).unwrap();
+        let encrypted = seal(&mut rng, &epk, plaintext, b"ctx").unwrap();
         let bytes = encrypted.to_bytes();
         let encrypted2 = EncryptedMessage::from_bytes(&bytes).unwrap();
-        let decrypted = open(&vk, &encrypted2).unwrap();
+        let decrypted = open(&vk, &encrypted2, b"ctx").unwrap();
 
         assert_eq!(&decrypted, plaintext);
     }
@@ -735,7 +804,7 @@ mod tests {
         let mut rng = rng();
         let vk = ViewingKey::from_seed(&[1u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
-        let encrypted = seal(&mut rng, &epk, b"test").unwrap();
+        let encrypted = seal(&mut rng, &epk, b"test", b"").unwrap();
         let capsule_bytes: [u8; CAPSULE_SIZE] = encrypted.capsule.to_bytes();
         assert_eq!(capsule_bytes.len(), CAPSULE_SIZE);
     }
@@ -791,7 +860,7 @@ mod tests {
         let mut rng = rng();
         let vk = ViewingKey::from_seed(&[55u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
-        let encrypted = seal(&mut rng, &epk, b"test").unwrap();
+        let encrypted = seal(&mut rng, &epk, b"test", b"").unwrap();
         let bytes = encrypted.capsule.to_bytes();
         assert!(matches!(Capsule::from_bytes(&bytes[..bytes.len() - 1]), Err(Error::InvalidLength)));
         let mut extended = bytes.to_vec();
@@ -831,12 +900,12 @@ mod tests {
         let vk = ViewingKey::from_seed(&[44u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
 
-        let encrypted = seal(&mut rng, &epk, b"do not tamper").unwrap();
+        let encrypted = seal(&mut rng, &epk, b"do not tamper", b"").unwrap();
         let mut bytes = encrypted.to_bytes();
         let last = bytes.len() - 1;
         bytes[last] ^= 0x01;
         let tampered = EncryptedMessage::from_bytes(&bytes).unwrap();
-        assert_eq!(open(&vk, &tampered), Err(Error::DecryptionFailed));
+        assert_eq!(open(&vk, &tampered, b""), Err(Error::DecryptionFailed));
     }
 
     #[test]
@@ -845,11 +914,11 @@ mod tests {
         let vk = ViewingKey::from_seed(&[66u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
 
-        let encrypted = seal(&mut rng, &epk, b"test").unwrap();
+        let encrypted = seal(&mut rng, &epk, b"test", b"").unwrap();
         let mut bytes = encrypted.to_bytes();
         bytes[0] ^= 0x01;
         let tampered = EncryptedMessage::from_bytes(&bytes).unwrap();
-        assert_eq!(open(&vk, &tampered), Err(Error::DecryptionFailed));
+        assert_eq!(open(&vk, &tampered, b""), Err(Error::DecryptionFailed));
     }
 
     #[test]
@@ -858,11 +927,11 @@ mod tests {
         let vk = ViewingKey::from_seed(&[77u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
 
-        let encrypted = seal(&mut rng, &epk, b"test").unwrap();
+        let encrypted = seal(&mut rng, &epk, b"test", b"").unwrap();
         let mut bytes = encrypted.to_bytes();
         bytes[33] ^= 0x01;
         let tampered = EncryptedMessage::from_bytes(&bytes).unwrap();
-        assert_eq!(open(&vk, &tampered), Err(Error::DecryptionFailed));
+        assert_eq!(open(&vk, &tampered, b""), Err(Error::DecryptionFailed));
     }
 
     #[test]
@@ -871,11 +940,11 @@ mod tests {
         let vk = ViewingKey::from_seed(&[55u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
 
-        let encrypted = seal(&mut rng, &epk, b"commitment test").unwrap();
+        let encrypted = seal(&mut rng, &epk, b"commitment test", b"").unwrap();
         let mut bytes = encrypted.to_bytes();
         bytes[CAPSULE_SIZE + NONCE_SIZE] ^= 0x01;
         let tampered = EncryptedMessage::from_bytes(&bytes).unwrap();
-        assert_eq!(open(&vk, &tampered), Err(Error::DecryptionFailed));
+        assert_eq!(open(&vk, &tampered, b""), Err(Error::DecryptionFailed));
     }
 
     #[test]
@@ -884,11 +953,11 @@ mod tests {
         let vk = ViewingKey::from_seed(&[88u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
 
-        let encrypted = seal(&mut rng, &epk, b"test").unwrap();
+        let encrypted = seal(&mut rng, &epk, b"test", b"").unwrap();
         let mut bytes = encrypted.to_bytes();
         bytes[CAPSULE_SIZE] ^= 0x01;
         let tampered = EncryptedMessage::from_bytes(&bytes).unwrap();
-        assert_eq!(open(&vk, &tampered), Err(Error::DecryptionFailed));
+        assert_eq!(open(&vk, &tampered, b""), Err(Error::DecryptionFailed));
     }
 
     // --- pinned test vector ---
@@ -943,8 +1012,8 @@ mod tests {
         let vk2 = ViewingKey::from_seed(&[2u8; SEED_SIZE]);
         let epk = vk1.encryption_public_key();
 
-        let encrypted = seal(&mut rng, &epk, b"committed").unwrap();
-        let result = open(&vk2, &encrypted);
+        let encrypted = seal(&mut rng, &epk, b"committed", b"").unwrap();
+        let result = open(&vk2, &encrypted, b"");
         assert_eq!(result, Err(Error::DecryptionFailed));
     }
 }
