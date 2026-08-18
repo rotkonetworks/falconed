@@ -45,10 +45,12 @@ hazmat = []
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "signature"] }
 fn-dsa = { version = "=0.4.0", default-features = false }
 ml-kem = { version = "=0.3.2", default-features = false }
-# rand_chacha 0.3 is on the rand_core 0.6 trait ecosystem, which fn-dsa still
-# speaks. it feeds falcon keygen only; ml-kem now derives from a spec-defined
-# 64-byte (d||z) seed and needs no rng at all.
-rand_chacha = { version = "=0.3.1", default-features = false }
+# neither derivation branch is driven by a third-party CSPRNG any more: ml-kem
+# takes a spec-defined 64-byte (d||z) seed, and falcon keygen is fed by
+# rng::SeedStream, a SHA-512 expansion of our own KDF output. that removed
+# rand_chacha (and ppv-lite86, zerocopy) and, more importantly, removed the last
+# place where an identity depended on a dependency's output stream.
+#
 # fn-dsa 0.4 is still on rand_core 0.6 while the dalek/ml-kem stack has moved to
 # 0.10. we expose 0.10 publicly and bridge to 0.6 internally (see rng::FnDsaRng).
 rand_core_06 = { package = "rand_core", version = "0.6", default-features = false }
@@ -66,9 +68,7 @@ serde = { version = "1", default-features = false, features = ["derive"], option
 zeroize = { version = "1.8", default-features = false, optional = true }
 
 [dev-dependencies]
-rand = "0.9"
 sha2 = "0.11"
-hex-literal = "1"
 criterion = "0.7"
 proptest = "1.4"
 

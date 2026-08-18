@@ -489,7 +489,7 @@ mod tests {
         // pin falcon sk tail (last 8 bytes of signing key)
         assert_eq!(
             &sk_bytes[sk_bytes.len() - 8..],
-            &[0xfe, 0x20, 0xc8, 0xf3, 0xb6, 0x0d, 0x9d, 0x33],
+            &[0x2d, 0xcc, 0xed, 0x10, 0x0d, 0x03, 0x4d, 0xf6],
             "falcon sk derivation changed — this is a breaking change"
         );
 

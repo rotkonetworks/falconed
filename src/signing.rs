@@ -53,25 +53,24 @@ impl SigningKey {
     ///
     /// the seed is expanded via SHA-512 into independent keying material:
     /// - ed25519 seed = `SHA-512(len || "falconed-ed25519" || master)[0..32]`
-    /// - falcon rng seed = `SHA-512(len || "falconed-falcon" || master)[0..32]`
+    /// - falcon seed stream = `SHA-512(len || "falconed-falcon" || master)`,
+    ///   expanded by [`rng::SeedStream`](crate::rng)
     ///
     /// the master seed is not stored — [`to_bytes`](Self::to_bytes) returns
     /// the expanded `ed25519_seed || falcon_sk`. callers who need the seed
     /// for backup or derivation must store it themselves.
     pub fn from_seed(seed: &[u8; SEED_SIZE]) -> Self {
-        use rand_chacha::rand_core::SeedableRng;
-
         // derive ed25519 seed via length-prefixed domain KDF
         let mut ed_kdf = crate::domain_kdf(b"falconed-ed25519", seed);
         let mut ed_seed = [0u8; 32];
         ed_seed.copy_from_slice(&ed_kdf[..32]);
         let ed25519 = Ed25519SigningKey::from_bytes(&ed_seed);
 
-        // derive falcon rng seed via length-prefixed domain KDF
-        let mut falcon_kdf = crate::domain_kdf(b"falconed-falcon", seed);
-        let mut falcon_rng_seed = [0u8; 32];
-        falcon_rng_seed.copy_from_slice(&falcon_kdf[..32]);
-        let mut falcon_rng = rand_chacha::ChaCha20Rng::from_seed(falcon_rng_seed);
+        // falcon keygen draws its seed from an rng, so drive it from a stream
+        // expanded directly from our own KDF output rather than routing through
+        // a third-party CSPRNG. see rng::SeedStream.
+        let mut falcon_rng =
+            crate::rng::SeedStream::new(crate::domain_kdf(b"falconed-falcon", seed));
 
         let mut falcon_sk = [0u8; FALCON_SECRET_KEY_SIZE];
         let mut falcon_pk = [0u8; FALCON_PUBLIC_KEY_SIZE];
@@ -81,8 +80,6 @@ impl SigningKey {
         // zeroize intermediates
         crate::zeroize_bytes(&mut ed_kdf);
         crate::zeroize_bytes(&mut ed_seed);
-        crate::zeroize_bytes(&mut falcon_kdf);
-        crate::zeroize_bytes(&mut falcon_rng_seed);
 
         Self { ed25519, falcon_sk }
     }
