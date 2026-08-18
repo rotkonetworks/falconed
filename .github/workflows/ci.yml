@@ -1,0 +1,123 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  # the important one.
+  #
+  # key derivation must be a function of the master seed and nothing else. a
+  # cargo feature that reaches a derivation code path would silently rekey every
+  # identity, and because cargo unifies features across the dependency graph it
+  # could be switched on by a crate the user has never heard of.
+  #
+  # this job runs the pinned vectors under every feature combination. if any
+  # cell fails, a feature is reaching derivation and that is a release blocker,
+  # not a test to update. see tests/derivation_stability.rs.
+  derivation-matrix:
+    name: derivation vectors (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - ''                                   # default
+          - '--no-default-features'
+          - '--no-default-features --features std'
+          - '--no-default-features --features zeroize'
+          - '--features serde'
+          - '--features hazmat'
+          - '--all-features'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # derivation_stability pins a digest over ALL derived material and needs
+      # no rng, so it runs under every feature combination including no_std.
+      # the finer per-component vectors live in the lib tests, which need an
+      # entropy source and therefore only build with `std`; the `test` job
+      # covers those.
+      - name: pinned derivation vectors
+        run: cargo test -p falconed ${{ matrix.features }} --test derivation_stability
+
+  test:
+    name: test (${{ matrix.rust }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: [stable, beta]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --all-features
+
+  # only the core crate holds the 1.85 line. falconed-substrate declares 1.89
+  # because the polkadot-sdk graph requires it — testing the workspace here
+  # would measure substrate's MSRV, not ours.
+  msrv:
+    name: msrv (1.85, core crate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.85'
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p falconed --all-features
+
+  lint:
+    name: clippy + docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # no `cargo fmt --check`: this codebase is hand-formatted and has never
+      # been rustfmt-clean. add the check once you decide to reformat, so the
+      # reformat lands as its own commit instead of inside an unrelated diff.
+      - run: cargo clippy --workspace --all-features --all-targets
+      - run: cargo doc --workspace --all-features --no-deps
+
+  # the crate is no_std + alloc; make sure it stays that way.
+  no-std:
+    name: no_std build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabi
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p falconed --no-default-features --target thumbv7em-none-eabi
+
+  # exact version pins on the derivation-critical crates are load-bearing;
+  # a stray `cargo update` that moves them must not pass silently.
+  locked:
+    name: lockfile drift
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --all-features --locked
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

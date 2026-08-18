@@ -18,8 +18,16 @@ SHA-512:
 
 ```text
 ed25519_seed  = SHA-512(len("falconed-ed25519")  || "falconed-ed25519"  || seed)[..32]
-falcon_seed   = SHA-512(len("falconed-falcon")   || "falconed-falcon"   || seed)[..32]
+falcon_stream = SHA-512(len("falconed-falcon")   || "falconed-falcon"   || seed)
+x25519_seed   = SHA-512(len("falconed-x25519")   || "falconed-x25519"   || seed)[..32]
+mlkem_seed    = SHA-512(len("falconed-mlkem")    || "falconed-mlkem"    || seed)
 ```
+
+the ML-KEM branch consumes the full 64-byte digest as the FIPS 203 `(d || z)`
+seed pair. the falcon branch expands its digest with `SHA-512(key || counter)`
+and feeds that to fn-dsa's keygen directly. neither routes through a
+third-party CSPRNG, so an identity depends only on the seed — not on some
+dependency's output stream.
 
 signing produces the concatenation `ed25519_sig || falcon_sig`. both
 components sign the same message. verification checks both components
@@ -27,6 +35,11 @@ unconditionally — `verify()` does not short-circuit on the first failure,
 preventing timing side-channels that would reveal which component failed.
 a `verify_fast()` method is provided for contexts where all inputs are
 public and timing is irrelevant.
+
+ed25519 verification is strict (`verify_strict`), and `VerifyingKey::from_bytes`
+rejects small-order ed25519 public keys. a small-order key would make the
+ed25519 half vacuous while still appearing to satisfy "an attacker must break
+both".
 
 ### encryption
 
@@ -39,6 +52,16 @@ KEMs unconditionally before checking for errors.
 
 authenticated encryption uses ChaCha20-Poly1305 with a key commitment
 scheme to prevent invisible salamanders (key-commitment attacks on AEAD).
+
+`seal`/`open` take an `aad` argument: authenticated but not encrypted, and
+bound into the key commitment as well as the AEAD. use it to tie a ciphertext
+to its context so it cannot be replayed into another one. pass `b""` if there
+is nothing to bind.
+
+**this is not sender-authenticated.** the KEM is ephemeral-static (HPKE Base
+mode): anyone holding the recipient's `EncryptionPublicKey` can produce a
+ciphertext that opens correctly. a successful `open` proves only that *someone*
+encrypted to you. sign the plaintext if you need to know who.
 
 ### key hierarchy
 
@@ -54,10 +77,9 @@ the master seed after derivation, `into_keys()` zeroizes it immediately.
 ## usage
 
 ```rust
-use falconed::{SigningKey, VerifyingKey, Signature};
-use rand_core::OsRng;
+use falconed::{os_rng, SigningKey, VerifyingKey, Signature};
 
-let sk = SigningKey::generate(&mut OsRng);
+let sk = SigningKey::generate(&mut os_rng());
 let vk = sk.verifying_key().unwrap();
 
 let msg = b"the quick brown fox";
@@ -74,10 +96,16 @@ interoperability with the `signature` crate ecosystem.
 fixed-size concatenation. no length prefixes, no ASN.1, no negotiation.
 
 ```text
-SigningKey    = ed25519_seed (32) || falcon_sk (1281)  = 1313 bytes
-VerifyingKey  = ed25519_vk  (32) || falcon_vk (897)   = 929 bytes
-Signature     = ed25519_sig (64) || falcon_sig (666)   = 730 bytes
+SigningKey    = ed25519_seed (32) || falcon_sk  (1281) = 1313 bytes
+VerifyingKey  = ed25519_vk   (32) || falcon_vk   (897) =  929 bytes
+Signature     = ed25519_sig  (64) || falcon_sig  (666) =  730 bytes
+ViewingKey    = x25519_sk    (32) || mlkem_seed   (64) =   96 bytes
+EncryptionPublicKey = x25519_pk (32) || mlkem_ek (1184) = 1216 bytes
 ```
+
+the `ViewingKey`'s ML-KEM half is its 64-byte `(d || z)` seed, not an expanded
+decapsulation key — that is the format FIPS 203 prefers and the only one that
+round-trips exactly.
 
 `to_bytes()` / `from_bytes()` on all types. `TryFrom<&[u8]>` works as
 expected.
@@ -86,12 +114,14 @@ expected.
 
 | feature | default | description |
 |---------|---------|-------------|
-| `std` | yes | std support via ed25519-dalek |
+| `std` | yes | `std::error::Error` impl |
 | `zeroize` | yes | zeroize secrets on drop via the `zeroize` crate |
 | `serde` | no | serde `Serialize`/`Deserialize` |
 | `hazmat` | no | expose internal key components |
-| `simd` | no | AVX2 acceleration for falcon on x86_64 |
-| `substrate` | no | substrate `sp_core::Pair` integration |
+
+there is deliberately **no** `simd` feature; see "derivation stability" below.
+substrate `sp_core::Pair` integration lives in the separate `falconed-substrate`
+crate, so this one does not inherit polkadot-sdk's release cadence.
 
 ### `no_std`
 
@@ -116,22 +146,45 @@ leaking which failed. `verify_fast()` short-circuits and must only be
 used when timing is irrelevant (all inputs public). decapsulation runs
 both KEMs before returning. key commitment uses `subtle::ConstantTimeEq`.
 constant-time properties of the underlying primitives depend on
-`ed25519-dalek` and `fn-dsa`.
+`ed25519-dalek` and `fn-dsa`. falcon's Gaussian sampler in particular is an
+active side-channel research area; this crate inherits fn-dsa's choices and
+makes no independent claim, which is worth weighing if you sign on shared
+hardware.
 
-**zeroization.** secret material is zeroized on drop via volatile writes
-and compiler fences. the `zeroize` feature (on by default) additionally
-uses the `zeroize` crate. decoded falcon signing keys are zeroized after
-each signing operation. `SpendingKey::into_keys()` zeroizes the seed
-immediately. note that we cannot guarantee that the optimizer, OS, or
-hardware will not copy secrets elsewhere in memory — this is a
-best-effort defense.
+**zeroization.** requires the `zeroize` feature (on by default). the falcon
+secret key and the master seed are zeroized on drop; `ed25519-dalek`,
+`x25519-dalek` and `ml-kem` zeroize their own material. decoded falcon signing
+keys are zeroized after each signing operation, and `SpendingKey::into_keys()`
+zeroizes the seed immediately.
 
-**deterministic derivation.** key derivation from seeds is deterministic
-but depends on the internal RNG consumption patterns of `fn-dsa`,
-`ml-kem`, and `rand_chacha`. upgrading these dependencies may silently
-change derived keys for the same seed. all three are pinned to exact
-versions. test vectors catch derivation drift in CI. **do not unpin
-these dependencies without re-verifying all test vectors.**
+anything a `to_bytes()` hands back is a plain array **you** own — it is not
+zeroized for you. same for `Pair::to_raw_vec()`, which returns the master seed.
+and we cannot stop the optimizer, OS, or hardware from having copied a secret
+elsewhere; this is defense in depth, not a guarantee.
+
+**derivation stability.** an identity is a pure function of its 32-byte master
+seed. if that mapping ever changes, every existing key is orphaned — a wallet
+re-derives a different account and silently cannot see its own funds.
+
+this is not hypothetical. fn-dsa 0.3 had a `shake256x4` feature that changed the
+seed → key expansion *inside* `keygen_from_seed`, and this crate once exposed it
+as `simd`. because cargo unifies features across the whole dependency graph, any
+unrelated crate anywhere downstream enabling it would have rekeyed every
+identity in that build — no API change, no warning. exact version pins did not
+help: the pin was already exact and the code path changed *within* the pinned
+version.
+
+what protects it now:
+
+- fn-dsa 0.4 removed the feature upstream, and ML-KEM derivation moved to the
+  spec-defined `(d || z)` seed, so neither branch depends on RNG consumption.
+- the four derivation-critical crates are `=`-pinned.
+- `tests/derivation_stability.rs` pins a digest over *all* derived material, and
+  CI runs it across the entire feature matrix — so a feature that reaches a
+  derivation path fails the build rather than shipping.
+
+**do not re-pin those vectors to make a build pass.** a change there is a
+major-version, migration-plan sized decision.
 
 **not audited.** this crate has not received a professional security
 audit. use it at your own risk.
@@ -151,7 +204,7 @@ AMD Ryzen 9 7950X, single-threaded:
 the falcon backend is [fn-dsa](https://crates.io/crates/fn-dsa) by
 thomas pornin (the original falcon author). pure rust, no C bindings.
 
-MSRV: **1.82** (required by fn-dsa).
+MSRV: **1.85**.
 
 ## license
 
