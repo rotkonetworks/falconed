@@ -3,12 +3,15 @@
 use crate::error::Error;
 use crate::signature::Signature;
 use crate::verifying::VerifyingKey;
-use crate::{ED25519_SEED_SIZE, FALCON_PUBLIC_KEY_SIZE, FALCON_SECRET_KEY_SIZE, FALCON_SIGNATURE_SIZE, SEED_SIZE, SIGNING_KEY_SIZE};
+use crate::{
+    ED25519_SEED_SIZE, FALCON_PUBLIC_KEY_SIZE, FALCON_SECRET_KEY_SIZE, FALCON_SIGNATURE_SIZE,
+    SEED_SIZE, SIGNING_KEY_SIZE, VERIFYING_KEY_SIZE,
+};
 
 use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use fn_dsa::{
-    KeyPairGenerator, KeyPairGenerator512, SigningKey as FnDsaSigningKey,
-    SigningKey512, FN_DSA_LOGN_512, HASH_ID_RAW,
+    KeyPairGenerator, KeyPairGenerator512, SigningKey as FnDsaSigningKey, SigningKey512,
+    FN_DSA_LOGN_512, HASH_ID_RAW,
 };
 
 // note: SigningKey512 derives ZeroizeOnDrop, so decoded keys are
@@ -20,11 +23,12 @@ use fn_dsa::{
 /// be trivially copyable. use [`to_bytes`](Self::to_bytes) and
 /// [`from_bytes`](Self::from_bytes) for explicit serialization when needed.
 ///
-/// the falcon public key is derived on demand from the secret key rather than
-/// stored, saving 897 bytes per key instance.
+/// the whole verifying key is kept beside the secret: both halves of every
+/// signature cover it (see `bound_message`).
 pub struct SigningKey {
     ed25519: Ed25519SigningKey,
     falcon_sk: [u8; FALCON_SECRET_KEY_SIZE],
+    vk: [u8; VERIFYING_KEY_SIZE],
 }
 
 impl SigningKey {
@@ -75,13 +79,25 @@ impl SigningKey {
         let mut falcon_sk = [0u8; FALCON_SECRET_KEY_SIZE];
         let mut falcon_pk = [0u8; FALCON_PUBLIC_KEY_SIZE];
         let mut kg = KeyPairGenerator512::default();
-        kg.keygen(FN_DSA_LOGN_512, &mut falcon_rng, &mut falcon_sk, &mut falcon_pk);
+        kg.keygen(
+            FN_DSA_LOGN_512,
+            &mut falcon_rng,
+            &mut falcon_sk,
+            &mut falcon_pk,
+        );
 
         // zeroize intermediates
         crate::zeroize_bytes(&mut ed_kdf);
         crate::zeroize_bytes(&mut ed_seed);
 
-        Self { ed25519, falcon_sk }
+        let vk = VerifyingKey::from_parts(ed25519.verifying_key(), falcon_pk).to_bytes();
+        let key = Self {
+            ed25519,
+            falcon_sk,
+            vk,
+        };
+        crate::zeroize_bytes(&mut falcon_sk);
+        key
     }
 
     /// derive a signing key from a seed slice.
@@ -126,25 +142,51 @@ impl SigningKey {
     where
         R: rand_core::CryptoRng + ?Sized,
     {
+        self.sign_with_context(rng, b"", msg)
+    }
+
+    /// sign a message under a caller's context (at most
+    /// [`MAX_CONTEXT_SIZE`](crate::MAX_CONTEXT_SIZE) bytes): a signature made
+    /// under one context never verifies under another, so one protocol's
+    /// signatures cannot be replayed in another.
+    ///
+    /// # errors
+    ///
+    /// [`Error::InvalidLength`] for a context over 255 bytes;
+    /// [`Error::SigningFailed`] if falcon signing fails (a corrupted key).
+    pub fn sign_with_context<R>(
+        &self,
+        rng: &mut R,
+        context: &[u8],
+        msg: &[u8],
+    ) -> Result<Signature, Error>
+    where
+        R: rand_core::CryptoRng + ?Sized,
+    {
         use ed25519_dalek::Signer;
 
+        // both halves sign the context, the whole hybrid key and the message
+        let bound = crate::bound_message(context, &self.vk, msg)?;
+
         // ed25519: deterministic signing per RFC 8032 — rng is NOT used here.
-        let ed_msg = crate::tagged_message(crate::ED25519_DOMAIN_TAG, msg);
+        let ed_msg = crate::tagged_message(crate::ED25519_DOMAIN_TAG, &bound);
         let ed_sig = self.ed25519.sign(&ed_msg);
 
-        let mut falcon_signer: SigningKey512 = FnDsaSigningKey::decode(&self.falcon_sk)
-            .ok_or(Error::InvalidFalconKey)?;
+        let mut falcon_signer: SigningKey512 =
+            FnDsaSigningKey::decode(&self.falcon_sk).ok_or(Error::InvalidFalconKey)?;
 
         // fn-dsa speaks rand_core 0.6; bridge without altering the byte stream.
         let mut falcon_rng = crate::rng::FnDsaRng(rng);
         let mut falcon_sig = [0u8; FALCON_SIGNATURE_SIZE];
-        falcon_signer.sign(
-            &mut falcon_rng,
-            &crate::FALCON_DOMAIN_CTX,
-            &HASH_ID_RAW,
-            msg,
-            &mut falcon_sig,
-        );
+        falcon_signer
+            .sign(
+                &mut falcon_rng,
+                &crate::FALCON_DOMAIN_CTX,
+                &HASH_ID_RAW,
+                &bound,
+                &mut falcon_sig,
+            )
+            .ok_or(Error::SigningFailed)?;
         // falcon_signer is ZeroizeOnDrop, automatically zeroized here
 
         Ok(Signature::from_parts(ed_sig, falcon_sig))
@@ -161,22 +203,13 @@ impl SigningKey {
     /// this should not happen under normal operation but can occur due to
     /// memory corruption or unsafe code.
     pub fn verifying_key(&self) -> Result<VerifyingKey, Error> {
-        let ed_vk = self.ed25519.verifying_key();
-
-        // derive falcon public key from secret key
-        let falcon_signer: SigningKey512 = FnDsaSigningKey::decode(&self.falcon_sk)
-            .ok_or(Error::InvalidFalconKey)?;
-
-        let mut falcon_pk = [0u8; FALCON_PUBLIC_KEY_SIZE];
-        falcon_signer.to_verifying_key(&mut falcon_pk);
-        // falcon_signer is ZeroizeOnDrop, automatically zeroized here
-
-        Ok(VerifyingKey::from_parts(ed_vk, falcon_pk))
+        VerifyingKey::from_bytes(&self.vk)
     }
 
     /// serialize the signing key to bytes.
     ///
-    /// format: `ed25519_seed (32) || falcon_sk (1281)`
+    /// format: `ed25519_seed (32) || falcon_sk (1345)` = 1377 bytes (fn-dsa
+    /// 0.4's falcon key ends with a 64-byte hash of its verifying key)
     pub fn to_bytes(&self) -> [u8; SIGNING_KEY_SIZE] {
         let mut out = [0u8; SIGNING_KEY_SIZE];
 
@@ -197,11 +230,29 @@ impl SigningKey {
         let mut falcon_sk = [0u8; FALCON_SECRET_KEY_SIZE];
         falcon_sk.copy_from_slice(&bytes[ED25519_SEED_SIZE..]);
 
-        // validate falcon key by attempting to decode it
-        let _: SigningKey512 = FnDsaSigningKey::decode(&falcon_sk)
-            .ok_or(Error::InvalidFalconKey)?;
+        // decode, and derive the verifying key the secret makes
+        let falcon_signer: SigningKey512 =
+            FnDsaSigningKey::decode(&falcon_sk).ok_or(Error::InvalidFalconKey)?;
+        let mut falcon_pk = [0u8; FALCON_PUBLIC_KEY_SIZE];
+        falcon_signer.to_verifying_key(&mut falcon_pk);
+        let vk = VerifyingKey::from_parts(ed25519.verifying_key(), falcon_pk).to_bytes();
+        let key = Self {
+            ed25519,
+            falcon_sk,
+            vk,
+        };
+        crate::zeroize_bytes(&mut falcon_sk);
 
-        Ok(Self { ed25519, falcon_sk })
+        // fn-dsa does not check the stored hash of the verifying key, and an
+        // inconsistent key signs garbage: prove the key signs what it verifies
+        let mut probe = ProbeRng;
+        let sig = key
+            .sign_with_context(&mut probe, b"falconed-from-bytes-check", b"")
+            .map_err(|_| Error::InvalidFalconKey)?;
+        VerifyingKey::from_bytes(&key.vk)?
+            .verify_with_context(b"falconed-from-bytes-check", b"", &sig)
+            .map_err(|_| Error::InvalidFalconKey)?;
+        Ok(key)
     }
 }
 
@@ -222,6 +273,25 @@ impl SigningKey {
     }
 }
 
+/// a fixed byte source for `from_bytes`'s self-check: its signature is never kept
+struct ProbeRng;
+
+impl rand_core::TryRng for ProbeRng {
+    type Error = core::convert::Infallible;
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(0x5a5a_5a5a)
+    }
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(0x5a5a_5a5a_5a5a_5a5a)
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        dest.fill(0x5a);
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for ProbeRng {}
+
 impl TryFrom<&[u8]> for SigningKey {
     type Error = Error;
 
@@ -238,26 +308,21 @@ impl Drop for SigningKey {
     fn drop(&mut self) {
         // zeroize falcon secret key material on drop.
         // ed25519-dalek handles its own zeroization internally.
-        #[cfg(feature = "zeroize")]
         {
             zeroize::Zeroize::zeroize(&mut self.falcon_sk);
         }
-        #[cfg(not(feature = "zeroize"))]
-        {
-            crate::zeroize_bytes(&mut self.falcon_sk);
-        }
     }
 }
 
-#[cfg(feature = "zeroize")]
 impl zeroize::Zeroize for SigningKey {
     fn zeroize(&mut self) {
-        // ed25519-dalek's SigningKey implements ZeroizeOnDrop internally
+        // both secrets: the falcon key, and the ed25519 seed (replaced by an
+        // all-zero one; the old key is dropped, which wipes it)
         zeroize::Zeroize::zeroize(&mut self.falcon_sk);
+        self.ed25519 = Ed25519SigningKey::from_bytes(&[0u8; ED25519_SEED_SIZE]);
     }
 }
 
-#[cfg(feature = "zeroize")]
 impl zeroize::ZeroizeOnDrop for SigningKey {}
 
 #[cfg(feature = "std")]

@@ -51,13 +51,33 @@ impl VerifyingKey {
     /// use [`verify_fast`](Self::verify_fast) if you need early-exit
     /// behaviour on public-input-only paths where timing is irrelevant.
     pub fn verify(&self, msg: &[u8], sig: &Signature) -> Result<(), Error> {
-        let ed_msg = crate::tagged_message(crate::ED25519_DOMAIN_TAG, msg);
+        self.verify_with_context(b"", msg, sig)
+    }
+
+    /// verify a signature made under a caller's context (see
+    /// `SigningKey::sign_with_context`): both halves, always.
+    pub fn verify_with_context(
+        &self,
+        context: &[u8],
+        msg: &[u8],
+        sig: &Signature,
+    ) -> Result<(), Error> {
+        // both halves signed the context, this WHOLE key and the message
+        let bound = crate::bound_message(context, &self.to_bytes(), msg)?;
+        let ed_msg = crate::tagged_message(crate::ED25519_DOMAIN_TAG, &bound);
         // verify_strict, not verify: rejects small-order and non-canonically
         // encoded A/R. see the note on `from_bytes` for why that matters here.
         let ed_ok = self.ed25519.verify_strict(&ed_msg, sig.ed25519()).is_ok();
 
         let falcon_ok = FnDsaVerifyingKey::decode(&self.falcon_pk)
-            .map(|vk: VerifyingKey512| vk.verify(sig.falcon(), &crate::FALCON_DOMAIN_CTX, &HASH_ID_RAW, msg))
+            .map(|vk: VerifyingKey512| {
+                vk.verify(
+                    sig.falcon(),
+                    &crate::FALCON_DOMAIN_CTX,
+                    &HASH_ID_RAW,
+                    &bound,
+                )
+            })
             .unwrap_or(false);
 
         if ed_ok && falcon_ok {
@@ -77,15 +97,21 @@ impl VerifyingKey {
     /// prefer [`verify`](Self::verify) unless you have measured that
     /// verification is a bottleneck.
     pub fn verify_fast(&self, msg: &[u8], sig: &Signature) -> Result<(), Error> {
-        let ed_msg = crate::tagged_message(crate::ED25519_DOMAIN_TAG, msg);
+        let bound = crate::bound_message(b"", &self.to_bytes(), msg)?;
+        let ed_msg = crate::tagged_message(crate::ED25519_DOMAIN_TAG, &bound);
         self.ed25519
             .verify_strict(&ed_msg, sig.ed25519())
             .map_err(|_| Error::VerificationFailed)?;
 
-        let falcon_vk: VerifyingKey512 = FnDsaVerifyingKey::decode(&self.falcon_pk)
-            .ok_or(Error::InvalidFalconKey)?;
+        let falcon_vk: VerifyingKey512 =
+            FnDsaVerifyingKey::decode(&self.falcon_pk).ok_or(Error::InvalidFalconKey)?;
 
-        if !falcon_vk.verify(sig.falcon(), &crate::FALCON_DOMAIN_CTX, &HASH_ID_RAW, msg) {
+        if !falcon_vk.verify(
+            sig.falcon(),
+            &crate::FALCON_DOMAIN_CTX,
+            &HASH_ID_RAW,
+            &bound,
+        ) {
             return Err(Error::VerificationFailed);
         }
 
@@ -93,7 +119,10 @@ impl VerifyingKey {
     }
 
     /// verify a signature, always checking both components.
-    #[deprecated(since = "0.2.0", note = "use verify() which now always checks both components")]
+    #[deprecated(
+        since = "0.2.0",
+        note = "use verify() which now always checks both components"
+    )]
     pub fn verify_all(&self, msg: &[u8], sig: &Signature) -> Result<(), Error> {
         self.verify(msg, sig)
     }
@@ -134,8 +163,8 @@ impl VerifyingKey {
         falcon_pk.copy_from_slice(&bytes[ED25519_PUBLIC_KEY_SIZE..]);
 
         // validate falcon public key by attempting to decode it
-        let _: VerifyingKey512 = FnDsaVerifyingKey::decode(&falcon_pk)
-            .ok_or(Error::InvalidFalconKey)?;
+        let _: VerifyingKey512 =
+            FnDsaVerifyingKey::decode(&falcon_pk).ok_or(Error::InvalidFalconKey)?;
 
         Ok(Self { ed25519, falcon_pk })
     }
@@ -187,7 +216,8 @@ impl core::hash::Hash for VerifyingKey {
 
 impl signature::Verifier<crate::Signature> for VerifyingKey {
     fn verify(&self, msg: &[u8], signature: &crate::Signature) -> Result<(), signature::Error> {
-        self.verify(msg, signature).map_err(|_| signature::Error::new())
+        self.verify(msg, signature)
+            .map_err(|_| signature::Error::new())
     }
 }
 

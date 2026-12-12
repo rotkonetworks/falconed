@@ -26,10 +26,13 @@ extern crate alloc;
 use alloc::vec::Vec;
 use codec::{Decode, Encode, Input, MaxEncodedLen, Output};
 use sp_core::crypto::{
-    ByteArray, CryptoType, CryptoTypeId, Derive, DeriveError, DeriveJunction,
-    Pair as TraitPair, Public as TraitPublic, SecretStringError,
-    Signature as TraitSignature,
+    ByteArray, CryptoType, CryptoTypeId, Derive, DeriveError, DeriveJunction, Pair as TraitPair,
+    Public as TraitPublic, SecretStringError, Signature as TraitSignature,
 };
+
+/// the context every substrate signature is made under: a falconed signature
+/// for a chain never verifies as one made by plain falconed, or the reverse
+pub const SUBSTRATE_CONTEXT: &[u8] = b"falconed-substrate";
 
 use falconed::{
     ENCRYPTION_PUBLIC_KEY_SIZE, SEED_SIZE, SIGNATURE_SIZE, SIGNING_KEY_SIZE, VERIFYING_KEY_SIZE,
@@ -147,10 +150,7 @@ impl scale_info::TypeInfo for Public {
             .path(scale_info::Path::new("Public", module_path!()))
             .composite(
                 scale_info::build::Fields::unnamed()
-                    .field(|f| {
-                        f.ty::<[u8; PUBLIC_IDENTITY_SIZE]>()
-                            .type_name("[u8; 2145]")
-                    }),
+                    .field(|f| f.ty::<[u8; PUBLIC_IDENTITY_SIZE]>().type_name("[u8; 2145]")),
             )
     }
 }
@@ -377,7 +377,8 @@ impl Pair {
         let Ok(s) = falconed::Signature::from_bytes(&sig.0) else {
             return false;
         };
-        vk.verify(message.as_ref(), &s).is_ok()
+        vk.verify_with_context(SUBSTRATE_CONTEXT, message.as_ref(), &s)
+            .is_ok()
     }
 }
 
@@ -437,7 +438,9 @@ impl TraitPair for Pair {
     fn sign(&self, message: &[u8]) -> Signature {
         let sk = falconed::SigningKey::from_bytes(&self.signing_key_bytes)
             .expect("stored signing key bytes are valid");
-        let sig = sk.sign(message).expect("signing with valid key succeeds");
+        let sig = sk
+            .sign_with_context(&mut falconed::os_rng(), SUBSTRATE_CONTEXT, message)
+            .expect("signing with valid key succeeds");
         Signature(sig.to_bytes())
     }
 
@@ -528,7 +531,10 @@ mod tests {
         let (pair, _) = Pair::generate();
         let public = pair.public();
         assert_eq!(public.as_ref().len(), PUBLIC_IDENTITY_SIZE);
-        assert_eq!(PUBLIC_IDENTITY_SIZE, VERIFYING_KEY_SIZE + ENCRYPTION_PUBLIC_KEY_SIZE);
+        assert_eq!(
+            PUBLIC_IDENTITY_SIZE,
+            VERIFYING_KEY_SIZE + ENCRYPTION_PUBLIC_KEY_SIZE
+        );
     }
 
     #[test]
@@ -563,7 +569,8 @@ mod tests {
         let epk = public.encryption_public_key().unwrap();
 
         // derive viewing key from same seed to decrypt
-        let spending = falconed::SpendingKey::from_seed_slice(pair.to_raw_vec().as_slice()).unwrap();
+        let spending =
+            falconed::SpendingKey::from_seed_slice(pair.to_raw_vec().as_slice()).unwrap();
         let viewing = spending.viewing_key();
 
         let mut rng = falconed::os_rng();

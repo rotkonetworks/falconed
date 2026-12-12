@@ -45,6 +45,26 @@ jobs:
       # covers those.
       - name: pinned derivation vectors
         run: cargo test -p falconed ${{ matrix.features }} --test derivation_stability
+      # the signature format is pinned the same way: a change to what both
+      # halves sign changes what every verifier accepts
+      - name: pinned signature vectors
+        if: ${{ !contains(matrix.features, '--no-default-features') }}
+        run: cargo test -p falconed ${{ matrix.features }} --test signature_stability
+
+  # wasm32 is where downstream (zafu) runs: fn-dsa emulates floating point
+  # there, so keys and signatures must still match the native vectors
+  wasm32:
+    name: wasm32-unknown-unknown
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: build without std, as downstream does
+        run: cargo build -p falconed --no-default-features --target wasm32-unknown-unknown
+
 
   test:
     name: test (${{ matrix.rust }})

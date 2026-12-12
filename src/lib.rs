@@ -61,7 +61,7 @@
 //! all types are fixed-size. concatenation, no length prefixes, no asn.1.
 //!
 //! ```text
-//! SigningKey   = ed25519_seed (32) || falcon_sk (1281) = 1313 bytes
+//! SigningKey   = ed25519_seed (32) || falcon_sk (1345) = 1377 bytes
 //! VerifyingKey = ed25519_pk (32) || falcon_pk (897) = 929 bytes
 //! Signature    = ed25519_sig (64) || falcon_sig (666) = 730 bytes
 //! ```
@@ -161,12 +161,39 @@ pub use rng::os_rng;
 /// domain tag prepended to messages before ed25519 signing/verification.
 /// prevents cross-protocol attacks where the ed25519 component could be
 /// stripped and replayed as a standalone ed25519 signature.
-pub(crate) const ED25519_DOMAIN_TAG: &[u8; 17] = b"falconed-ed25519\x00";
+pub(crate) const ED25519_DOMAIN_TAG: &[u8; 20] = b"falconed-ed25519-v2\x00";
 
 /// domain context passed to fn-dsa for falcon signing/verification.
 /// uses fn-dsa's built-in `0x00 || len(ctx) || ctx || msg` framing.
 pub(crate) const FALCON_DOMAIN_CTX: fn_dsa::DomainContext<'static> =
-    fn_dsa::DomainContext(b"falconed-falcon");
+    fn_dsa::DomainContext(b"falconed-falcon-v2");
+
+/// the most a caller's context may take: it is framed with one length byte.
+pub const MAX_CONTEXT_SIZE: usize = 255;
+
+/// what both halves sign: the caller's context, the WHOLE hybrid verifying
+/// key, then the message - `u8 len(ctx) || ctx || vk (929) || msg`.
+///
+/// binding the full key is what stops a key built from someone else's
+/// ed25519 half and an attacker's falcon half (or the other way round) from
+/// accepting halves of their signatures; the context keeps one protocol's
+/// signatures from verifying in another (the substrate crate signs under its own).
+pub(crate) fn bound_message(
+    context: &[u8],
+    vk: &[u8; VERIFYING_KEY_SIZE],
+    msg: &[u8],
+) -> Result<alloc::vec::Vec<u8>, Error> {
+    if context.len() > MAX_CONTEXT_SIZE {
+        return Err(Error::InvalidLength);
+    }
+    let mut buf =
+        alloc::vec::Vec::with_capacity(1 + context.len() + VERIFYING_KEY_SIZE + msg.len());
+    buf.push(context.len() as u8);
+    buf.extend_from_slice(context);
+    buf.extend_from_slice(vk);
+    buf.extend_from_slice(msg);
+    Ok(buf)
+}
 
 /// build a domain-tagged message: `tag || msg`.
 ///
@@ -217,15 +244,14 @@ pub use verifying::VerifyingKey;
 
 // re-export encryption types at crate root for convenience
 pub use encryption::{
-    seal, open, EncryptedMessage, EncryptionPublicKey, ViewingKey,
-    Capsule, CAPSULE_SIZE, ENCRYPTION_PUBLIC_KEY_SIZE, VIEWING_KEY_SIZE,
-    X25519_PUBLIC_KEY_SIZE, X25519_SECRET_KEY_SIZE,
+    open, seal, Capsule, EncryptedMessage, EncryptionPublicKey, ViewingKey, CAPSULE_SIZE,
+    ENCRYPTION_PUBLIC_KEY_SIZE, VIEWING_KEY_SIZE, X25519_PUBLIC_KEY_SIZE, X25519_SECRET_KEY_SIZE,
 };
 
 // re-export signature traits for convenience
 pub use ::signature::{Signer, Verifier};
 
-use fn_dsa::{sign_key_size, vrfy_key_size, signature_size, FN_DSA_LOGN_512};
+use fn_dsa::{sign_key_size, signature_size, vrfy_key_size, FN_DSA_LOGN_512};
 
 /// ed25519 signature size in bytes.
 pub const ED25519_SIGNATURE_SIZE: usize = 64;
@@ -348,7 +374,9 @@ mod tests {
         let pk = sk.verifying_key().unwrap();
         let hex = format!("{}", pk);
         assert_eq!(hex.len(), VERIFYING_KEY_SIZE * 2);
-        assert!(hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(hex
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     }
 
     #[test]

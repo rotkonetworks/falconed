@@ -21,7 +21,9 @@ default = ["std", "zeroize"]
 # `sign_with_rng()` and supply your own CryptoRng there.
 std = ["dep:getrandom"]
 serde = ["dep:serde", "ed25519-dalek/serde"]
-zeroize = ["dep:zeroize", "ed25519-dalek/zeroize", "ml-kem/zeroize", "x25519-dalek/zeroize"]
+# zeroization is always on (it is not optional for secrets); the feature stays
+# only so manifests that name it keep building
+zeroize = []
 # expose internal key components - use with caution
 hazmat = []
 
@@ -42,9 +44,15 @@ hazmat = []
 # keys from the same seed. ALWAYS verify the pinned test vectors
 # (deterministic_signing_keygen_test_vector, deterministic_keygen_test_vector)
 # before upgrading, and treat any change as a breaking release.
-ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "signature"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "signature", "zeroize"] }
 fn-dsa = { version = "=0.4.0", default-features = false }
-ml-kem = { version = "=0.3.2", default-features = false }
+# fn-dsa takes its sub-crates at ^0.4, and keygen and signing live there: an
+# `=` on fn-dsa alone would let a 0.4.x of them change derived keys downstream
+fn-dsa-comm = { version = "=0.4.0", default-features = false }
+fn-dsa-kgen = { version = "=0.4.0", default-features = false }
+fn-dsa-sign = { version = "=0.4.0", default-features = false }
+fn-dsa-vrfy = { version = "=0.4.0", default-features = false }
+ml-kem = { version = "=0.3.2", default-features = false, features = ["zeroize"] }
 # neither derivation branch is driven by a third-party CSPRNG any more: ml-kem
 # takes a spec-defined 64-byte (d||z) seed, and falcon keygen is fed by
 # rng::SeedStream, a SHA-512 expansion of our own KDF output. that removed
@@ -56,16 +64,16 @@ ml-kem = { version = "=0.3.2", default-features = false }
 rand_core_06 = { package = "rand_core", version = "0.6", default-features = false }
 
 # not derivation-critical
-chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = { version = "0.4", default-features = false, features = ["sys_rng"], optional = true }
 rand_core = { version = "0.10", default-features = false }
 sha2 = { version = "0.11", default-features = false }
 subtle = { version = "2", default-features = false }
 signature = { version = "3", default-features = false, features = ["rand_core"] }
-x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "precomputed-tables"] }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "precomputed-tables", "zeroize"] }
 
 serde = { version = "1", default-features = false, features = ["derive"], optional = true }
-zeroize = { version = "1.8", default-features = false, optional = true }
+zeroize = { version = "1.8", default-features = false }
 
 [dev-dependencies]
 sha2 = "0.11"

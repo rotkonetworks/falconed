@@ -24,6 +24,8 @@ pub enum Error {
     InvalidSignature,
     /// invalid key length.
     InvalidLength,
+    /// falcon signing failed (a corrupted or inconsistent signing key)
+    SigningFailed,
     /// AEAD encryption failed.
     EncryptionFailed,
     /// AEAD decryption failed (wrong key, corrupted ciphertext, or tampered data).
@@ -40,6 +42,7 @@ impl fmt::Display for Error {
             Error::InvalidMlKemKey => write!(f, "invalid ml-kem key"),
             Error::InvalidSignature => write!(f, "invalid signature"),
             Error::InvalidLength => write!(f, "invalid length"),
+            Error::SigningFailed => write!(f, "signing failed"),
             Error::EncryptionFailed => write!(f, "encryption failed"),
             Error::DecryptionFailed => write!(f, "decryption failed"),
         }

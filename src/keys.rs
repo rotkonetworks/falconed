@@ -62,7 +62,9 @@ impl SpendingKey {
     {
         let mut seed = [0u8; SEED_SIZE];
         csprng.fill_bytes(&mut seed);
-        Self::from_seed(&seed)
+        let key = Self::from_seed(&seed);
+        crate::zeroize_bytes(&mut seed);
+        key
     }
 
     /// derive a spending key deterministically from a 32-byte master seed.
@@ -101,20 +103,15 @@ impl SpendingKey {
     ///
     /// ```
     /// use falconed::{os_rng, SpendingKey};
-        ///
+    ///
     /// let sk = SpendingKey::generate(&mut os_rng());
     /// let (signing, viewing) = sk.into_keys();
     /// // seed is gone — only signing + viewing keys remain
     /// ```
     pub fn into_keys(mut self) -> (SigningKey, ViewingKey) {
         // zeroize seed before moving out the keys
-        #[cfg(feature = "zeroize")]
         {
             zeroize::Zeroize::zeroize(&mut self.seed);
-        }
-        #[cfg(not(feature = "zeroize"))]
-        {
-            crate::zeroize_bytes(&mut self.seed);
         }
 
         // wrap in ManuallyDrop to prevent Drop from running on the
@@ -181,18 +178,12 @@ impl SpendingKey {
 impl Drop for SpendingKey {
     fn drop(&mut self) {
         // zeroize the seed; inner keys handle their own drop
-        #[cfg(feature = "zeroize")]
         {
             zeroize::Zeroize::zeroize(&mut self.seed);
-        }
-        #[cfg(not(feature = "zeroize"))]
-        {
-            crate::zeroize_bytes(&mut self.seed);
         }
     }
 }
 
-#[cfg(feature = "zeroize")]
 impl zeroize::ZeroizeOnDrop for SpendingKey {}
 
 #[cfg(feature = "std")]
@@ -270,7 +261,10 @@ impl FullViewingKey {
     }
 
     /// verify a signature, always checking both components.
-    #[deprecated(since = "0.2.0", note = "use verify() which now always checks both components")]
+    #[deprecated(
+        since = "0.2.0",
+        note = "use verify() which now always checks both components"
+    )]
     #[allow(deprecated)]
     pub fn verify_all(&self, msg: &[u8], sig: &Signature) -> Result<(), Error> {
         self.verifying_key.verify_all(msg, sig)
@@ -307,7 +301,6 @@ impl FullViewingKey {
     }
 }
 
-#[cfg(feature = "zeroize")]
 impl zeroize::ZeroizeOnDrop for FullViewingKey {}
 
 #[cfg(all(test, feature = "std"))]
@@ -452,7 +445,8 @@ mod tests {
         let fvk1 = sk1.full_viewing_key().unwrap();
         let fvk2 = sk2.full_viewing_key().unwrap();
 
-        let encrypted = encryption::seal(&mut rng, &fvk1.encryption_public_key(), b"private", b"").unwrap();
+        let encrypted =
+            encryption::seal(&mut rng, &fvk1.encryption_public_key(), b"private", b"").unwrap();
         assert!(encryption::open(fvk2.viewing_key(), &encrypted, b"").is_err());
     }
 }

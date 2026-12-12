@@ -314,9 +314,10 @@ impl ViewingKey {
 
         let x_static_pk = X25519PublicKey::from(&self.x25519);
         let mlkem_ek = self.mlkem_dk.encapsulation_key();
-        let mlkem_shared = self.mlkem_dk.decapsulate(&capsule.mlkem_ciphertext);
+        let mut mlkem_shared = self.mlkem_dk.decapsulate(&capsule.mlkem_ciphertext);
 
         if !x_ok {
+            crate::zeroize_bytes(mlkem_shared.as_mut_slice());
             return Err(Error::DecryptionFailed);
         }
 
@@ -325,10 +326,10 @@ impl ViewingKey {
         // ml-kem ek + ct included for full transcript binding (conservative).
         // length-prefixed domain tag for consistency with crate-wide KDF design.
         let kem_tag = b"falconed-hybrid-kem";
-        let combined = Sha512::new()
+        let mut combined = Sha512::new()
             .chain_update([kem_tag.len() as u8])
             .chain_update(kem_tag)
-            .chain_update(mlkem_shared)
+            .chain_update(mlkem_shared.as_slice())
             .chain_update(x_shared.as_bytes())
             .chain_update(capsule.x25519_ephemeral.as_bytes())
             .chain_update(x_static_pk.as_bytes())
@@ -338,6 +339,8 @@ impl ViewingKey {
 
         let mut out = [0u8; SHARED_SECRET_SIZE];
         out.copy_from_slice(&combined[..32]);
+        crate::zeroize_bytes(combined.as_mut_slice());
+        crate::zeroize_bytes(mlkem_shared.as_mut_slice());
         Ok(SharedSecret(out))
     }
 
@@ -375,7 +378,6 @@ impl ViewingKey {
     }
 }
 
-#[cfg(feature = "zeroize")]
 impl zeroize::ZeroizeOnDrop for ViewingKey {}
 
 // --- EncryptionPublicKey ---
@@ -394,15 +396,15 @@ impl EncryptionPublicKey {
             return Err(Error::EncryptionFailed);
         }
 
-        let (mlkem_ct, mlkem_shared) = self.mlkem_ek.encapsulate_with_rng(rng);
+        let (mlkem_ct, mut mlkem_shared) = self.mlkem_ek.encapsulate_with_rng(rng);
 
         // ml-kem shared secret first (conservative ordering).
         // length-prefixed domain tag for consistency with crate-wide KDF design.
         let kem_tag = b"falconed-hybrid-kem";
-        let combined = Sha512::new()
+        let mut combined = Sha512::new()
             .chain_update([kem_tag.len() as u8])
             .chain_update(kem_tag)
-            .chain_update(mlkem_shared)
+            .chain_update(mlkem_shared.as_slice())
             .chain_update(x_shared.as_bytes())
             .chain_update(x_ephemeral_pk.as_bytes())
             .chain_update(self.x25519.as_bytes())
@@ -412,6 +414,8 @@ impl EncryptionPublicKey {
 
         let mut secret = [0u8; SHARED_SECRET_SIZE];
         secret.copy_from_slice(&combined[..32]);
+        crate::zeroize_bytes(combined.as_mut_slice());
+        crate::zeroize_bytes(mlkem_shared.as_mut_slice());
 
         let capsule = Capsule {
             x25519_ephemeral: x_ephemeral_pk,
@@ -446,8 +450,7 @@ impl EncryptionPublicKey {
 
         let ek_key = Key::<MlKemEk>::try_from(&bytes[X25519_PUBLIC_KEY_SIZE..])
             .map_err(|_| Error::InvalidLength)?;
-        let mlkem_ek =
-            <MlKemEk as TryKeyInit>::new(&ek_key).map_err(|_| Error::InvalidMlKemKey)?;
+        let mlkem_ek = <MlKemEk as TryKeyInit>::new(&ek_key).map_err(|_| Error::InvalidMlKemKey)?;
 
         Ok(Self { x25519, mlkem_ek })
     }
@@ -532,7 +535,12 @@ impl EncryptedMessage {
 
         let ciphertext = bytes[commit_start + KEY_COMMITMENT_SIZE..].to_vec();
 
-        Ok(Self { capsule, nonce, key_commitment: kc, ciphertext })
+        Ok(Self {
+            capsule,
+            nonce,
+            key_commitment: kc,
+            ciphertext,
+        })
     }
 }
 
@@ -569,13 +577,18 @@ where
     let capsule_bytes = capsule.to_bytes();
     let kc = key_commitment(&secret.0, &nonce_bytes, &capsule_bytes, aad);
 
-    let cipher = ChaCha20Poly1305::new_from_slice(&secret.0)
-        .map_err(|_| Error::InvalidLength)?;
+    let cipher = ChaCha20Poly1305::new_from_slice(&secret.0).map_err(|_| Error::InvalidLength)?;
     // secret is zeroized on drop
 
     let nonce = Nonce::try_from(&nonce_bytes[..]).map_err(|_| Error::InvalidLength)?;
     let ciphertext = cipher
-        .encrypt(&nonce, Payload { msg: plaintext, aad })
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .map_err(|_| Error::EncryptionFailed)?;
 
     Ok(EncryptedMessage {
@@ -611,14 +624,19 @@ pub fn open(
         return Err(Error::DecryptionFailed);
     }
 
-    let cipher = ChaCha20Poly1305::new_from_slice(&secret.0)
-        .map_err(|_| Error::InvalidLength)?;
+    let cipher = ChaCha20Poly1305::new_from_slice(&secret.0).map_err(|_| Error::InvalidLength)?;
     // secret is zeroized on drop
 
     let nonce = Nonce::try_from(&message.nonce[..]).map_err(|_| Error::InvalidLength)?;
 
     cipher
-        .decrypt(&nonce, Payload { msg: message.ciphertext.as_slice(), aad })
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: message.ciphertext.as_slice(),
+                aad,
+            },
+        )
         .map_err(|_| Error::DecryptionFailed)
 }
 
@@ -704,7 +722,10 @@ mod tests {
         let epk = vk.encryption_public_key();
 
         let encrypted = seal(&mut rng, &epk, b"bound", b"context-v1").unwrap();
-        assert_eq!(open(&vk, &encrypted, b"context-v2"), Err(Error::DecryptionFailed));
+        assert_eq!(
+            open(&vk, &encrypted, b"context-v2"),
+            Err(Error::DecryptionFailed)
+        );
         assert_eq!(open(&vk, &encrypted, b""), Err(Error::DecryptionFailed));
     }
 
@@ -828,7 +849,9 @@ mod tests {
         let epk = vk.encryption_public_key();
         let hex = format!("{}", epk);
         assert_eq!(hex.len(), ENCRYPTION_PUBLIC_KEY_SIZE * 2);
-        assert!(hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(hex
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     }
 
     // --- rejection tests ---
@@ -837,11 +860,20 @@ mod tests {
     fn from_bytes_rejects_truncated_viewing_key() {
         let vk = ViewingKey::from_seed(&[55u8; SEED_SIZE]);
         let bytes = vk.to_bytes();
-        assert!(matches!(ViewingKey::from_bytes(&bytes[..bytes.len() - 1]), Err(Error::InvalidLength)));
+        assert!(matches!(
+            ViewingKey::from_bytes(&bytes[..bytes.len() - 1]),
+            Err(Error::InvalidLength)
+        ));
         let mut extended = bytes.to_vec();
         extended.push(0);
-        assert!(matches!(ViewingKey::from_bytes(&extended), Err(Error::InvalidLength)));
-        assert!(matches!(ViewingKey::from_bytes(&[]), Err(Error::InvalidLength)));
+        assert!(matches!(
+            ViewingKey::from_bytes(&extended),
+            Err(Error::InvalidLength)
+        ));
+        assert!(matches!(
+            ViewingKey::from_bytes(&[]),
+            Err(Error::InvalidLength)
+        ));
     }
 
     #[test]
@@ -849,10 +881,16 @@ mod tests {
         let vk = ViewingKey::from_seed(&[55u8; SEED_SIZE]);
         let epk = vk.encryption_public_key();
         let bytes = epk.to_bytes();
-        assert!(matches!(EncryptionPublicKey::from_bytes(&bytes[..bytes.len() - 1]), Err(Error::InvalidLength)));
+        assert!(matches!(
+            EncryptionPublicKey::from_bytes(&bytes[..bytes.len() - 1]),
+            Err(Error::InvalidLength)
+        ));
         let mut extended = bytes.to_vec();
         extended.push(0);
-        assert!(matches!(EncryptionPublicKey::from_bytes(&extended), Err(Error::InvalidLength)));
+        assert!(matches!(
+            EncryptionPublicKey::from_bytes(&extended),
+            Err(Error::InvalidLength)
+        ));
     }
 
     #[test]
@@ -862,17 +900,26 @@ mod tests {
         let epk = vk.encryption_public_key();
         let encrypted = seal(&mut rng, &epk, b"test", b"").unwrap();
         let bytes = encrypted.capsule.to_bytes();
-        assert!(matches!(Capsule::from_bytes(&bytes[..bytes.len() - 1]), Err(Error::InvalidLength)));
+        assert!(matches!(
+            Capsule::from_bytes(&bytes[..bytes.len() - 1]),
+            Err(Error::InvalidLength)
+        ));
         let mut extended = bytes.to_vec();
         extended.push(0);
-        assert!(matches!(Capsule::from_bytes(&extended), Err(Error::InvalidLength)));
+        assert!(matches!(
+            Capsule::from_bytes(&extended),
+            Err(Error::InvalidLength)
+        ));
     }
 
     #[test]
     fn from_bytes_rejects_truncated_encrypted_message() {
         use alloc::vec;
         let min_size = CAPSULE_SIZE + NONCE_SIZE + KEY_COMMITMENT_SIZE + TAG_SIZE;
-        assert!(matches!(EncryptedMessage::from_bytes(&vec![0u8; min_size - 1]), Err(Error::InvalidLength)));
+        assert!(matches!(
+            EncryptedMessage::from_bytes(&vec![0u8; min_size - 1]),
+            Err(Error::InvalidLength)
+        ));
     }
 
     /// a non-canonically encoded ml-kem encapsulation key must be rejected,

@@ -30,7 +30,13 @@ third-party CSPRNG, so an identity depends only on the seed — not on some
 dependency's output stream.
 
 signing produces the concatenation `ed25519_sig || falcon_sig`. both
-components sign the same message. verification checks both components
+components sign the same bound message, `len(ctx) || ctx || vk || msg`: the
+caller's context (`sign_with_context`, at most 255 bytes; empty for `sign`),
+the WHOLE 929-byte hybrid verifying key, then the message. binding the full
+key means a key built from one party's ed25519 half and another's falcon half
+accepts no mix of their signature halves; the context keeps one protocol's
+signatures from verifying in another (`falconed-substrate` signs under its
+own). verification checks both components
 unconditionally — `verify()` does not short-circuit on the first failure,
 preventing timing side-channels that would reveal which component failed.
 a `verify_fast()` method is provided for contexts where all inputs are
@@ -96,7 +102,7 @@ interoperability with the `signature` crate ecosystem.
 fixed-size concatenation. no length prefixes, no ASN.1, no negotiation.
 
 ```text
-SigningKey    = ed25519_seed (32) || falcon_sk  (1281) = 1313 bytes
+SigningKey    = ed25519_seed (32) || falcon_sk  (1345) = 1377 bytes
 VerifyingKey  = ed25519_vk   (32) || falcon_vk   (897) =  929 bytes
 Signature     = ed25519_sig  (64) || falcon_sig  (666) =  730 bytes
 ViewingKey    = x25519_sk    (32) || mlkem_seed   (64) =   96 bytes
@@ -115,7 +121,7 @@ expected.
 | feature | default | description |
 |---------|---------|-------------|
 | `std` | yes | `std::error::Error` impl |
-| `zeroize` | yes | zeroize secrets on drop via the `zeroize` crate |
+| `zeroize` | yes | kept for compatibility: zeroization is always on now |
 | `serde` | no | serde `Serialize`/`Deserialize` |
 | `hazmat` | no | expose internal key components |
 
@@ -151,9 +157,12 @@ active side-channel research area; this crate inherits fn-dsa's choices and
 makes no independent claim, which is worth weighing if you sign on shared
 hardware.
 
-**zeroization.** requires the `zeroize` feature (on by default). the falcon
-secret key and the master seed are zeroized on drop; `ed25519-dalek`,
-`x25519-dalek` and `ml-kem` zeroize their own material. decoded falcon signing
+**zeroization.** always on, whatever the features (it used to need the
+`zeroize` feature, which a `--no-default-features` build such as wasm32
+dropped silently). the falcon secret key and the master seed are zeroized on
+drop; `ed25519-dalek`, `x25519-dalek`, `ml-kem` and `chacha20poly1305` are
+built with their own zeroization; `SigningKey::zeroize()` clears both secrets;
+KEM intermediates are wiped after use. decoded falcon signing
 keys are zeroized after each signing operation, and `SpendingKey::into_keys()`
 zeroizes the seed immediately.
 
